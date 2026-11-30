@@ -88,6 +88,13 @@ int lua_GetCharacterFacing(lua_State* L);
 bool lua_camera_available();
 int lua_SetCharacterCameraTrack(lua_State* L);
 
+// Hit reactions: SetCharacterHitReactions(charIndex, enabled) turns the unit's hit flinch
+// (the 1 s upper-body overlay SoldierAnimator::SetDamageDir starts on every hit, Steam
+// 0x00643470) off or back on. Damage, the HUD's hit marker and the death animation's
+// direction are untouched. Kept per unit, so it ends with the unit's life.
+bool lua_hit_reactions_available();
+int lua_SetCharacterHitReactions(lua_State* L);
+
 // Explosions and positions:
 //   CreateExplosion(class, x, y, z [, owner]) sets off a loaded explosion class (an
 //   explosion ODF the level loaded) at a point, credited to the owner character
@@ -97,3 +104,31 @@ int lua_SetCharacterCameraTrack(lua_State* L);
 bool lua_explosion_available();
 int lua_CreateExplosion(lua_State* L);
 int lua_GetCharacterPosition(lua_State* L);
+
+// Objects (the same light userdata GameObjects stock functions take):
+//   GetObjectsInRange(x, y, z, radius [, max]) -> { object, ... }: soldiers, vehicles,
+//   buildings and props whose collision reaches into the sphere
+//   (CollisionManager::GetObjectsInRange, Steam 0x0045E210, as explosions query).
+//   DamageObject(object, amount [, owner]) damages it through Damageable::ApplyDamage
+//   (0x004895E0), credited to the owner character: kills count for them.
+//   PushObject(object, vx, vy, vz) adds a velocity to a soldier the way an explosion's
+//   push does (ApplyPush); the soldier picks fly or tumble from the result.
+//   GetCharacterAim(charIndex) -> x, y, z, the direction the unit aims (Controllable
+//   mEyeDir), up and down included.
+bool lua_objects_available();
+int lua_GetObjectsInRange(lua_State* L);
+int lua_DamageObject(lua_State* L);
+int lua_PushObject(lua_State* L);
+int lua_GetCharacterAim(lua_State* L);
+
+// Launches:
+//   LaunchCharacter(charIndex, vx, vy, vz [, thrower]) sets the soldier's velocity and
+//   puts it in its flailing FLY state (EntitySoldier::Fly, 0x004EE200) whatever the
+//   direction, then follows it until it lands. OnCharacterImpact(fn(char, object)) fires
+//   once for each object it runs into on the way (from EntitySoldier::CollisionCallback,
+//   0x004E5380; object nil for geometry with none, at most once), never for the thrower;
+//   OnCharacterLanded(fn(char)) when it comes down. GetCharacterImpactInfo() inside them
+//   -> x, y, z, speed.
+bool lua_flight_available();
+int lua_LaunchCharacter(lua_State* L);
+int lua_GetCharacterImpactInfo(lua_State* L);

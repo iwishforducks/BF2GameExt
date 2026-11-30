@@ -55,6 +55,10 @@ static const LuaEventDef kEvents[] = {
    { "ComboAttackHit",       LuaEventFamily::CharacterGameObject, lua_combo_available },
    // lua_attach.cpp: a held character was let go (victim, holder unit).
    { "CharacterDetached",    LuaEventFamily::CharacterGameObject, lua_attach_available },
+   // lua_attach.cpp: a character sent off with LaunchCharacter ran into an object
+   // (character, object), or came down (character, nil).
+   { "CharacterImpact",      LuaEventFamily::CharacterGameObject, lua_flight_available },
+   { "CharacterLanded",      LuaEventFamily::CharacterGameObject, lua_flight_available },
 };
 static_assert(_countof(kEvents) == (size_t)LuaEventId::Count,
               "kEvents[] and LuaEventId must stay in step");

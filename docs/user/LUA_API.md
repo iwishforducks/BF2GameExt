@@ -306,6 +306,7 @@ never picks on its own. Steam only for now, like the functions above.
 | `GetCharacterPosition(charIndex)` | The unit's origin (its feet), `x, y, z`. Stock `GetWorldPosition` gives the collision centre instead. Nil if the character has no unit. | 1.2.0 |
 | `CreateExplosion(class, x, y, z [, owner])` | Sets off an explosion class the level has loaded (an explosion ODF) at a point, with its damage, push, shake, effect and sound. Kills and damage are credited to the `owner` character. Use it to put a melee move's area effect where it lands: a combo's `PlayExplosion()` always goes off at the unit's feet. Returns true, or nil if the class isn't loaded. | 1.2.0 |
 | `SetCharacterCameraTrack(charIndex [, track])` | For a player: with `track` true (the default) the camera stops where it is and turns to follow their unit, the engine's death camera, as props with `TrackDeathOnAttach` use. With `track` false the normal chase camera comes back. Useful while the player is carried or thrown, when the chase camera would swing with the unit. Returns true, or nil if the character isn't a player or has no unit. | 1.2.0 |
+| `SetCharacterHitReactions(charIndex, enabled)` | With `enabled` false, the unit stops playing its hit flinch, the one-second upper-body jolt every hit starts. Damage, the HUD's hit marker and the direction of its death animation are unchanged. Useful while one unit holds another, where the holder's flinch shakes the held one. The setting belongs to the current unit and ends when it dies; `true` turns the flinch back on. Returns true, or nil if the character has no unit (or is dead, when turning it off). | 1.2.0 |
 
 ```lua
 -- An AI creature charges: hold Sprint, then press Fire once it is actually sprinting
@@ -328,6 +329,52 @@ Things to know:
   the machine it runs on, so in multiplayer only the host's own player is affected.
 - **The death camera ends itself on death.** A tracked player who then dies just stays on the
   death camera, as after any death; only a player who survives needs `track` false.
+
+## Objects and Launches
+
+Lets a script find what is around a point, hurt it with kill credit, knock soldiers about,
+and throw a character so it flails and reports what it hits. Objects are the same light
+userdata stock functions take (`GetCharacterUnit`, `GetEntityClass`, `GetObjectHealth` and
+so on). Steam only for now, and host only.
+
+| Function | Description | Since |
+|----------|-------------|-------|
+| `GetObjectsInRange(x, y, z, radius [, max])` | A list of the soldiers, vehicles, buildings and props whose collision reaches into the sphere, as explosions find their targets. `max` defaults to 32 (at most 128). Returns a table, empty when nothing is there. | 1.2.0 |
+| `DamageObject(object, amount [, owner])` | Damages any object through the engine's own damage path (shields first, then health), credited to the `owner` character: a kill counts for them, as with weapons. Returns true, or nil for a bad object. | 1.2.0 |
+| `PushObject(object, vx, vy, vz)` | Adds a velocity to a soldier the way an explosion's push does. Fast enough and it flies or tumbles, by the engine's own rules. Soldiers already flying or tumbling take it too; units with Acklay data (`IsAcklay`) and non-soldiers ignore it. Returns true, or nil for a bad object. | 1.2.0 |
+| `GetCharacterAim(charIndex)` | The direction the unit is aiming, `x, y, z`, up and down included (`GetCharacterFacing` is the body's, which stays level). Nil if the character has no unit. | 1.2.0 |
+| `LaunchCharacter(charIndex, vx, vy, vz [, thrower])` | Sets the soldier's velocity and puts it in its flailing state whatever the direction, even flat or straight down, where a push alone would make it tumble along the ground. It then follows the flight until the unit comes down: see the two events below. Hits on the `thrower` character are never reported. Returns true, or nil if the unit is missing, dead or held (`DetachCharacter` it first). | 1.2.0 |
+| `OnCharacterImpact(fn)` | Fires once for each object a launched character runs into in the air. `fn(charIndex, object)` gets the launched character and what it hit, or nil for geometry that is not an object (at most once per flight). Comes with the `Name`/`Team`/`Class` filters, which match the launched character, and `ReleaseCharacterImpact`. | 1.2.0 |
+| `OnCharacterLanded(fn)` | Fires when a launched character comes down, alive or dead. `fn(charIndex)`. Same filters, and `ReleaseCharacterLanded`. | 1.2.0 |
+| `GetCharacterImpactInfo()` | Inside those two callbacks: `x, y, z, speed`, where the character was and how fast it was going (m/s). Nil outside them. | 1.2.0 |
+
+```lua
+-- Throw a held victim where the thrower aims, then hurt everything around where it lands.
+DetachCharacter(victim)
+local ax, ay, az = GetCharacterAim(thrower)
+LaunchCharacter(victim, ax * 16, ay * 16, az * 16, thrower)
+
+OnCharacterLanded(function(character)
+    local x, y, z = GetCharacterImpactInfo()
+    for _, object in ipairs(GetObjectsInRange(x, y, z, 4)) do
+        if object ~= GetCharacterUnit(character) then
+            DamageObject(object, 200, thrower)
+        end
+    end
+end)
+```
+
+Things to know:
+
+- **No wall check.** `GetObjectsInRange` returns what is in the sphere, walls or not;
+  explosions also skip targets behind static geometry.
+- **Big objects reach in.** A building is returned when its collision reaches the sphere,
+  so its centre (`GetWorldPosition`) can be well outside the radius.
+- **A flight ends** when the character lands, after 8 seconds, or on the next
+  `LaunchCharacter` for it. A character killed in the air still reports its landing, when
+  the body stops falling.
+- **Impacts are reported after the unit's update**, not inside the collision pass, so a
+  callback can damage, kill or launch freely.
 
 ## Loading Screen
 

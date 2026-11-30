@@ -36,6 +36,8 @@ enum class LuaEventId {
    ComboStateEnter,
    ComboAttackHit,
    CharacterDetached,
+   CharacterImpact,
+   CharacterLanded,
    Count
 };
 
