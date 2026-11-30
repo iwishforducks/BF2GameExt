@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "lua_events.hpp"
 #include "lua_funcs.hpp"
+#include "lua_combo.hpp"
+#include "lua_attach.hpp"
 #include "core/resolve.hpp"
 #include "core/game_addrs.hpp"
 #include "core/game_build.hpp"
@@ -36,6 +38,7 @@ static constexpr uint16_t kEventRefWordLive = 7;
 struct LuaEventDef {
    const char*    name;      // becomes On<name>, On<name>Name/Team/Class, Release<name>
    LuaEventFamily family;
+   bool         (*available)(); // null = always; otherwise the feature that fires it is installed
 };
 
 // ---------------------------------------------------------------------------
@@ -45,7 +48,13 @@ struct LuaEventDef {
 static const LuaEventDef kEvents[] = {
    // The engine fires CharacterEnterVehicle but never wired up the exit side,
    // so this is the one genuinely missing half of a stock pair.
-   { "CharacterExitVehicle", LuaEventFamily::CharacterGameObject },
+   { "CharacterExitVehicle", LuaEventFamily::CharacterGameObject, nullptr },
+   // lua_combo.cpp: a melee weapon entered a combo state (character, unit), and a
+   // combo attack reached a victim that did not deflect it (attacker, victim).
+   { "ComboStateEnter",      LuaEventFamily::CharacterGameObject, lua_combo_available },
+   { "ComboAttackHit",       LuaEventFamily::CharacterGameObject, lua_combo_available },
+   // lua_attach.cpp: a held character was let go (victim, holder unit).
+   { "CharacterDetached",    LuaEventFamily::CharacterGameObject, lua_attach_available },
 };
 static_assert(_countof(kEvents) == (size_t)LuaEventId::Count,
               "kEvents[] and LuaEventId must stay in step");
@@ -141,6 +150,7 @@ static void register_all()
 
    for (size_t i = 0; i < _countof(kEvents); ++i) {
       const LuaEventDef& def = kEvents[i];
+      if (def.available && !def.available()) continue;
 
       const uintptr_t tmpl = family_template(def.family);
       FamilyRegs regs = {};

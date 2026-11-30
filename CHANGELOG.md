@@ -123,6 +123,19 @@ Scripts can check the running version through `GameExt.version` or
 
   `AcklayCollisionRadius` and `AcklayCollisionOffset` set the check sphere, otherwise a fixed 3 m round the feet, which stops a creature bigger than the Acklay being hit on its far limbs. Mine triggers, vehicle boarding reach and some AI checks read the same radius. `AcklayStopDistance` sets how close an AI creature walks in to melee, otherwise 1.5 times that radius. `AcklayFootBone`, `AcklayFootstepSound0` to `5`, `AcklayFootHeight` and `AcklayFootLiftHeight` replace the Acklay's fixed claws and step sounds, walker-style. The body itself is already the creature's own: an `IsAcklay` unit collides with the primitives of its `GeometryName` model. Inherited through `ClassParent`.
   See [Acklay Creatures](docs/user/ACKLAY.md).
+- **Combo access from Lua** - `GetCharacterComboState` and `SetCharacterComboState` read and
+  force a melee unit's combo state, including states no transition reaches, so a script
+  can run part of a combo itself. `OnComboStateEnter` fires on every state change, and
+  `OnComboAttackHit` fires when a combo attack lands, with `GetComboAttackHitId` naming
+  the attack. Both events have the stock `Name`/`Team`/`Class` filters. Steam only for
+  now. See the [Lua API](docs/user/LUA_API.md#combos).
+- **Holding characters from Lua** - `AttachCharacterToBone` holds one character on another's
+  bone, shifted and turned in its own axes as the script asks, playing a pose and unable to move or fire, and can
+  move it to another bone mid-hold. `DetachCharacter` lets it go, optionally thrown so it flails
+  through the air, in world or holder axes. `KillCharacter` kills with credit to a killer, which stock `KillObject`
+  can't, and can make the body vanish (for a victim that was eaten). `OnCharacterDetached` reports every release, including the automatic ones when
+  either side dies. `GetObjectCharacter` turns a unit back into its character. Steam only
+  for now. See the [Lua API](docs/user/LUA_API.md#holding-characters).
 - **`dualcannon` weapon class** - A `cannon` with a second gun in the soldier's other
   hand (`OffhandGeometryName`, `OffhandHardPoint`, `OffhandFirePointName`) that fires
   from each gun in turn, per trigger pull or within a salvo (`AlternateMode`). Each gun

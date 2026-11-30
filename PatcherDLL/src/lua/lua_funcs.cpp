@@ -2,6 +2,8 @@
 #include "util/content_census.hpp"
 #include "util/ini_state.hpp"
 #include "lua_funcs.hpp"
+#include "lua_combo.hpp"
+#include "lua_attach.hpp"
 #include "lua_hooks.hpp"
 #include "core/resolve.hpp"
 #include "core/game_addrs.hpp"
@@ -1822,6 +1824,26 @@ void register_lua_functions(lua_State* L)
 {
    for (const lua_func_entry* entry = custom_functions; entry->name; ++entry)
       lua_register_func(L, entry->name, entry->func);
+
+   // Combo access (lua_combo.cpp): only where its hooks went in, so a script can
+   // test `if SetCharacterComboState then` on builds that lack them.
+   lua_combo_reset();
+   if (lua_combo_available()) {
+      lua_register_func(L, "GetCharacterComboState", lua_GetCharacterComboState);
+      lua_register_func(L, "SetCharacterComboState", lua_SetCharacterComboState);
+      lua_register_func(L, "GetComboAttackHitId",    lua_GetComboAttackHitId);
+   }
+   // Holding characters on bones (lua_attach.cpp), likewise only where installed.
+   lua_attach_reset();
+   if (lua_attach_available()) {
+      lua_register_func(L, "AttachCharacterToBone",    lua_AttachCharacterToBone);
+      lua_register_func(L, "DetachCharacter",          lua_DetachCharacter);
+      lua_register_func(L, "GetCharacterHolder",       lua_GetCharacterHolder);
+      lua_register_func(L, "GetAttachedCharacter",     lua_GetAttachedCharacter);
+      lua_register_func(L, "GetObjectCharacter",       lua_GetObjectCharacter);
+      lua_register_func(L, "KillCharacter",            lua_KillCharacter);
+      lua_register_func(L, "GetCharacterDetachReason", lua_GetCharacterDetachReason);
+   }
 
    // Detection table for scripts. GameExt is a table (still truthy, so the
    // classic `if GameExt then ... end` presence check keeps working) that

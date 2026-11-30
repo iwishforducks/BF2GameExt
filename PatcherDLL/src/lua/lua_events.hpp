@@ -33,6 +33,9 @@ enum class LuaEventFamily {
 // Stable ids for the events in kEvents[]. Features fire by id.
 enum class LuaEventId {
    CharacterExitVehicle,
+   ComboStateEnter,
+   ComboAttackHit,
+   CharacterDetached,
    Count
 };
 

@@ -1,0 +1,789 @@
+#include "pch.h"
+#include "lua_attach.hpp"
+#include "lua_events.hpp"
+#include "core/entity_layout.hpp"
+#include "core/game_addrs.hpp"
+#include "core/game_build.hpp"
+#include "core/pbl_hash.hpp"
+#include "core/resolve.hpp"
+#include "game/Battlefront2/Source/Character.h"
+#include "util/install_log.hpp"
+
+#include <detours.h>
+
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+// See lua_attach.hpp for what this does and why.
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Layout (Steam; read off the instructions named)
+// ---------------------------------------------------------------------------
+
+// The soldier's Controllable is 0x240 into the EntitySoldier (EntityPropAnimated adds
+// 0x240 to its attached soldier before calling SetPilotInfo). Character::mUnit points
+// at it; the GameObject/entity is the start of the soldier.
+constexpr uint32_t kControllable = 0x240;
+// Entity sub-object whose vtable has GetMatrix (+0x40) and GetPose (+0x44): stock
+// Lua GetEntityMatrix calls both on [entity+0xC]. The collision calls take it too.
+constexpr uint32_t kGeometry       = 0x0C;
+constexpr uint32_t kSlotGetMatrix  = 0x40;
+constexpr uint32_t kSlotGetPose    = 0x44;
+// GameObject vtable, on the entity itself: SetupPose(RedPose&) at +0x40
+// (EntityPropAnimated's bone_root lookup) and SetVelocity(const PblVector3&) at +0x48
+// (the grappling hook's release).
+constexpr uint32_t kSlotSetupPose   = 0x40;
+constexpr uint32_t kSlotSetVelocity = 0x48;
+// ApplyPush(const PblVector3& dir, float speed, bool set) at +0x8C: WeaponMelee's hit
+// push calls it there (CALL [EAX+0x8C] at 0x0068D00D); the soldier's is 0x004E1690.
+constexpr uint32_t kSlotApplyPush   = 0x8C;
+// Controllable vtable: SetPilotInfo at +0x84 (EntityPropAnimated), Stand at +0x98
+// (the grappling hook's release).
+constexpr uint32_t kSlotSetPilotInfo = 0x84;
+constexpr uint32_t kSlotStand        = 0x98;
+// Damageable sub-object (UpdateFire: LEA ECX,[ESI+0x140] before ApplyDamage).
+constexpr uint32_t kDamageable = 0x140;
+// The grappling hook's LockInput(1.0f): byte [soldier+0x471] = (b & ~0x20) | 0x1C,
+// float [soldier+0x474] = 1.0. Same fields as SoldierLayout::inputLockFlags/Time,
+// which are Controllable-relative.
+constexpr uint8_t kLockMaskSet   = 0x1C;
+constexpr uint8_t kLockMaskClear = 0x20;
+
+constexpr int kStateDead = 15; // EntitySoldier::DEAD
+
+constexpr uint32_t kBoneRoot = 0x16E27226;
+static_assert(pbl_temp_hash("bone_root") == kBoneRoot, "the root bone the engine compensates for");
+
+// RedPose: EntityPropAnimated builds one on the stack (0x408 bytes, first and last
+// dwords zeroed) for SetupPose; this is generously sized and fully zeroed.
+constexpr size_t kPoseBytes = 0x1000;
+
+// ---------------------------------------------------------------------------
+// Engine calls
+// ---------------------------------------------------------------------------
+
+using VoidThisFn     = void(__fastcall*)(uintptr_t self, void* edx);
+using BoolThisFn     = bool(__fastcall*)(uintptr_t self, void* edx);
+using PtrThisFn      = const void*(__fastcall*)(uintptr_t self, void* edx);
+using PtrArgFn       = void(__fastcall*)(uintptr_t self, void* edx, const void* arg);
+using UpdateFn       = bool(__fastcall*)(uintptr_t self, void* edx, float dt);
+using PushFn         = void(__fastcall*)(uintptr_t self, void* edx, const float* dir, float speed, bool set);
+using FindAnimFn     = int(__fastcall*)(uint32_t hash);
+using PoseFindFn     = const float*(__cdecl*)(const void* table, int size, uint32_t hash);
+using PilotInfoFn    = void(__fastcall*)(uintptr_t self, void* edx, const float* matrix, const float* velocity,
+                                      int animation, int animate, float frame1, float frame2, float blend, float dt);
+using DamageOwnerFn  = void*(__fastcall*)(void* self, void* edx, void* character, void* object, int team,
+                                        void* entityClass, void* weaponClass, float scale);
+using InstantDeathFn = void(__fastcall*)(uintptr_t self, void* edx, const void* owner, int checkProtection);
+
+UpdateFn       s_update       = nullptr; // Detours trampoline
+FindAnimFn     s_findAnim     = nullptr;
+PoseFindFn     s_poseFind     = nullptr;
+VoidThisFn     s_collRemove   = nullptr;
+VoidThisFn     s_collAttached = nullptr;
+VoidThisFn     s_collSoft     = nullptr;
+BoolThisFn     s_collInList   = nullptr;
+DamageOwnerFn  s_damageOwner  = nullptr;
+InstantDeathFn s_instantDeath = nullptr;
+
+template <class F>
+F vslot(uintptr_t object, uint32_t slot)
+{
+   return reinterpret_cast<F>((*reinterpret_cast<void***>(object))[slot / 4]);
+}
+
+// ---------------------------------------------------------------------------
+// Characters
+// ---------------------------------------------------------------------------
+
+uintptr_t character_slot(int index)
+{
+   if (!g_addr->char_array_base || !g_addr->max_chars || index < 0) return 0;
+   const uintptr_t base  = *(uintptr_t*)resolve(g_addr->char_array_base);
+   const int       count = *(int*)resolve(g_addr->max_chars);
+   if (!base || index >= count) return 0;
+   return base + (uintptr_t)index * layout::Character::kSize;
+}
+
+uintptr_t unit_of(int index)
+{
+   const uintptr_t slot = character_slot(index);
+   return slot ? *(uintptr_t*)(slot + layout::Character::kUnit) : 0;
+}
+
+int index_of(uintptr_t unit)
+{
+   if (!unit || !g_addr->char_array_base || !g_addr->max_chars) return -1;
+   const uintptr_t base  = *(uintptr_t*)resolve(g_addr->char_array_base);
+   const int       count = *(int*)resolve(g_addr->max_chars);
+   if (!base) return -1;
+   for (int i = 0; i < count; ++i)
+      if (*(uintptr_t*)(base + (uintptr_t)i * layout::Character::kSize + layout::Character::kUnit) == unit) return i;
+   return -1;
+}
+
+int soldier_state(uintptr_t unit)
+{
+   return *(int*)(unit + g_soldier->mState);
+}
+
+// ---------------------------------------------------------------------------
+// Matrices: PblMatrix is a row-major 4x4 used as v' = v * M (D3DX), so a * b
+// applies a first.
+// ---------------------------------------------------------------------------
+
+void mul(const float* a, const float* b, float* out)
+{
+   float r[16];
+   for (int i = 0; i < 4; ++i)
+      for (int j = 0; j < 4; ++j)
+         r[i * 4 + j] = a[i * 4 + 0] * b[0 * 4 + j] + a[i * 4 + 1] * b[1 * 4 + j] + a[i * 4 + 2] * b[2 * 4 + j] +
+                        a[i * 4 + 3] * b[3 * 4 + j];
+   std::memcpy(out, r, sizeof(r));
+}
+
+void translation(float x, float y, float z, float* out)
+{
+   static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+   std::memcpy(out, kIdentity, sizeof(kIdentity));
+   out[12] = x;
+   out[13] = y;
+   out[14] = z;
+}
+
+// Inverse of a rotation + translation (what PblMatrix::GetInverseFast assumes).
+void inverse_rigid(const float* m, float* out)
+{
+   float r[16] = {};
+   for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j) r[i * 4 + j] = m[j * 4 + i];
+   for (int j = 0; j < 3; ++j) r[12 + j] = -(m[12] * r[0 * 4 + j] + m[13] * r[1 * 4 + j] + m[14] * r[2 * 4 + j]);
+   r[15] = 1.0f;
+   std::memcpy(out, r, sizeof(r));
+}
+
+// ---------------------------------------------------------------------------
+// Attachments
+// ---------------------------------------------------------------------------
+
+struct Attachment {
+   uintptr_t victim;      // Controllable
+   uintptr_t holder;      // Controllable
+   int       victimIndex;
+   int       holderIndex;
+   uint32_t  bone;        // 0 = the holder's origin
+   int       animation;
+   // world = pre * local * bone * holderMatrix
+   //   pre:   victim side. Puts the victim's root (not its feet) on the point, shifted by
+   //          the script's offset and turned by its yaw/pitch/roll, both in the victim's
+   //          own axes.
+   //   local: holder side. Identity, or the placement kept when the victim moved to
+   //          another bone.
+   float     pre[16];
+   float     local[16];
+   bool      active;      // collision swapped; first done in the victim's own update
+};
+std::vector<Attachment> s_attachments;
+
+enum class Reason { Script, Killed, VictimDied, HolderDied, HolderGone, VictimGone };
+const char* const kReasonNames[] = {"script", "killed", "victim_died", "holder_died", "holder_gone", "victim_gone"};
+bool   s_detachActive = false;
+Reason s_detachReason = Reason::Script;
+
+int find_victim(uintptr_t victim)
+{
+   for (size_t i = 0; i < s_attachments.size(); ++i)
+      if (s_attachments[i].victim == victim) return (int)i;
+   return -1;
+}
+
+int find_holder(uintptr_t holder)
+{
+   for (size_t i = 0; i < s_attachments.size(); ++i)
+      if (s_attachments[i].holder == holder) return (int)i;
+   return -1;
+}
+
+void take(int i, Attachment* out)
+{
+   *out = s_attachments[(size_t)i];
+   s_attachments.erase(s_attachments.begin() + i);
+}
+
+void push_attachment(const Attachment& a) { s_attachments.push_back(a); }
+
+// Rotation by yaw (about +Y), pitch (about +X) and roll (about +Z), in degrees, in the
+// row-vector convention: roll is applied first, then pitch, then yaw.
+void rotation_ypr(float yaw, float pitch, float roll, float* out)
+{
+   const float k = 3.14159265f / 180.0f;
+   const float cy = cosf(yaw * k), sy = sinf(yaw * k);
+   const float cp = cosf(pitch * k), sp = sinf(pitch * k);
+   const float cr = cosf(roll * k), sr = sinf(roll * k);
+   const float ry[16] = {cy, 0, -sy, 0, 0, 1, 0, 0, sy, 0, cy, 0, 0, 0, 0, 1};
+   const float rx[16] = {1, 0, 0, 0, 0, cp, sp, 0, 0, -sp, cp, 0, 0, 0, 0, 1};
+   const float rz[16] = {cr, sr, 0, 0, -sr, cr, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+   float t[16];
+   mul(rz, rx, t);
+   mul(t, ry, out);
+}
+
+// The victim side of the placement. With the victim's bind-pose bone_root R|t, the
+// root lands on the point the way EntityPropAnimated arranges it (inverse(root) =
+// T(-t) * R^T). The shift and the turn are in the victim's model axes (x right, y up,
+// z front), the turn about the root, so the shift turns with the victim:
+// pre = T(-t) * T(shift) * turn * R^T. Without a root it is T(shift) * turn.
+void victim_side(uintptr_t victimEntity, const float* shift, const float* turn, float* out)
+{
+   float moved[16];
+   translation(shift[0], shift[1], shift[2], moved);
+   mul(moved, turn, moved);
+   turn = moved;
+   alignas(16) static uint8_t pose[kPoseBytes];
+   std::memset(pose, 0, sizeof(pose));
+   vslot<PtrArgFn>(victimEntity, kSlotSetupPose)(victimEntity, nullptr, pose);
+   const float* root = s_poseFind(pose + 4, 0x100, kBoneRoot);
+   if (!root) {
+      std::memcpy(out, turn, sizeof(float) * 16);
+      return;
+   }
+   float back[16], rt[16], t[16];
+   translation(-root[12], -root[13], -root[14], back);
+   inverse_rigid(root, rt);
+   rt[12] = rt[13] = rt[14] = 0.0f;   // R^T alone
+   mul(back, turn, t);
+   mul(t, rt, out);
+}
+
+// The holder's bone in world space (bone * holderMatrix), or its origin for bone 0 or
+// a holder without an animated pose.
+void holder_point(uintptr_t holder, uint32_t boneHash, float* out)
+{
+   const uintptr_t holderGeometry = holder - kControllable + kGeometry;
+   const float* holderMatrix = (const float*)vslot<PtrThisFn>(holderGeometry, kSlotGetMatrix)(holderGeometry, nullptr);
+   const void*  holderPose   = vslot<PtrThisFn>(holderGeometry, kSlotGetPose)(holderGeometry, nullptr);
+   const float* bone = (boneHash && holderPose) ? s_poseFind((const uint8_t*)holderPose + 4, 0x100, boneHash) : nullptr;
+   if (bone) mul(bone, holderMatrix, out);
+   else std::memcpy(out, holderMatrix, sizeof(float) * 16);
+}
+
+void make_attached(const Attachment& a)
+{
+   const uintptr_t geometry = a.victim - kControllable + kGeometry;
+   s_collRemove(geometry, nullptr);
+   s_collAttached(geometry, nullptr);
+}
+
+void lock_input(uintptr_t unit)
+{
+   uint8_t& flags = *(uint8_t*)(unit + g_soldier->inputLockFlags);
+   flags = (uint8_t)((flags & ~kLockMaskClear) | kLockMaskSet);
+   *(float*)(unit + g_soldier->inputLockTime) = 1.0f;
+}
+
+void pose_victim(const Attachment& a, float dt)
+{
+   float world[16];
+   holder_point(a.holder, a.bone, world);
+   mul(a.local, world, world);
+   mul(a.pre, world, world);
+
+   static const float kZero[3] = {0.0f, 0.0f, 0.0f};
+   vslot<PilotInfoFn>(a.victim, kSlotSetPilotInfo)(a.victim, nullptr, world, kZero, a.animation, 1, -1.0f, -1.0f,
+                                                   -1.0f, dt);
+   lock_input(a.victim);
+}
+
+// Put a held victim back on its feet with soft collision, the grappling hook's way.
+// Skipped for a dead victim: Stand() would revive its state, and its own Kill()
+// already handles an attached soldier.
+// A throw goes through the soldier's own ApplyPush(dir, speed, set): it sets the
+// velocity, and with more than 3 m/s along the ground normal the soldier goes into
+// its flailing FLY state, as an explosion knocks it; a flatter, fast throw tumbles.
+void let_go(const Attachment& a, Reason why, const float* velocity)
+{
+   if (!a.active || why == Reason::VictimDied) return;
+   const uintptr_t entity   = a.victim - kControllable;
+   const uintptr_t geometry = entity + kGeometry;
+   if (s_collInList(geometry, nullptr)) s_collRemove(geometry, nullptr);
+   s_collSoft(geometry, nullptr);
+   static const float kZero[3] = {0.0f, 0.0f, 0.0f};
+   vslot<PtrArgFn>(entity, kSlotSetVelocity)(entity, nullptr, kZero);
+   vslot<VoidThisFn>(a.victim, kSlotStand)(a.victim, nullptr);
+   if (!velocity) return;
+   const float speed = sqrtf(velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2]);
+   if (speed < 0.001f) return;
+   const float dir[3] = {velocity[0] / speed, velocity[1] / speed, velocity[2] / speed};
+   vslot<PushFn>(entity, kSlotApplyPush)(entity, nullptr, dir, speed, true);
+}
+
+void fire_detached(const Attachment& a, Reason why)
+{
+   void* character = lua_event_character_from_index(a.victimIndex);
+   if (!character) return;
+   void* holderEntity = why == Reason::HolderGone ? nullptr : (void*)(a.holder - kControllable);
+   s_detachActive = true;
+   s_detachReason = why;
+   lua_event_fire(LuaEventId::CharacterDetached, character, holderEntity);
+   s_detachActive = false;
+}
+
+bool release_guarded(const Attachment& a, Reason why, const float* velocity)
+{
+   __try {
+      let_go(a, why, velocity);
+      return true;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+}
+
+void release(int i, Reason why, const float* velocity)
+{
+   Attachment a{};
+   take(i, &a);
+   release_guarded(a, why, velocity);
+   fire_detached(a, why);
+}
+
+// Why this attachment has to end now, or -1 while it holds.
+int check(const Attachment& a)
+{
+   __try {
+      if (unit_of(a.victimIndex) != a.victim) return (int)Reason::VictimGone;
+      if (soldier_state(a.victim) == kStateDead) return (int)Reason::VictimDied;
+      if (unit_of(a.holderIndex) != a.holder) return (int)Reason::HolderGone;
+      if (soldier_state(a.holder) == kStateDead) return (int)Reason::HolderDied;
+      return -1;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return (int)Reason::VictimGone;
+   }
+}
+
+bool drive_guarded(Attachment& a, float dt)
+{
+   __try {
+      if (!a.active) {
+         make_attached(a);
+         a.active = true;
+      }
+      pose_victim(a, dt);
+      return true;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+}
+
+// After the soldier's own update: if it is held, put it back in the hand.
+void drive(uintptr_t unit, float dt)
+{
+   const int i = find_victim(unit);
+   if (i < 0) return;
+   const int why = check(s_attachments[(size_t)i]);
+   if (why >= 0) {
+      release(i, (Reason)why, nullptr);
+      return;
+   }
+   if (!drive_guarded(s_attachments[(size_t)i], dt)) release(i, Reason::VictimGone, nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Hidden bodies (KillCharacter's hide)
+// ---------------------------------------------------------------------------
+
+// SetPilotInfo with bAnimate = false takes the soldier out of the scene and the
+// collision manager without touching its state: the way a closed cockpit hides its
+// pilot. The engine's own gib death leaves a dead soldier out of the scene the same
+// way, and nothing adds it back before it is deleted.
+void hide_body(uintptr_t unit)
+{
+   const uintptr_t geometry = unit - kControllable + kGeometry;
+   float matrix[16];
+   std::memcpy(matrix, vslot<PtrThisFn>(geometry, kSlotGetMatrix)(geometry, nullptr), sizeof(matrix));
+   static const float kZero[3] = {0.0f, 0.0f, 0.0f};
+   vslot<PilotInfoFn>(unit, kSlotSetPilotInfo)(unit, nullptr, matrix, kZero, -1, 0, -1.0f, -1.0f, -1.0f, 0.0f);
+}
+
+bool hide_guarded(uintptr_t unit)
+{
+   __try {
+      hide_body(unit);
+      return true;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+}
+
+// InstantDeath only zeroes the health: the death itself happens in the victim's next
+// update. A killed-and-hidden victim is hidden at once and again after that update,
+// in case the death path touched it.
+struct HiddenBody {
+   uintptr_t unit;
+   int       updatesLeft;
+};
+std::vector<HiddenBody> s_hidden;
+
+bool is_dead_guarded(uintptr_t unit)
+{
+   __try {
+      return soldier_state(unit) == kStateDead;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+}
+
+void check_hidden(uintptr_t unit)
+{
+   for (size_t i = 0; i < s_hidden.size(); ++i) {
+      if (s_hidden[i].unit != unit) continue;
+      const bool dead = is_dead_guarded(unit);
+      if (dead) hide_guarded(unit);
+      if (dead || --s_hidden[i].updatesLeft <= 0) s_hidden.erase(s_hidden.begin() + (ptrdiff_t)i);
+      return;
+   }
+}
+
+bool __fastcall hooked_soldier_update(uintptr_t unit, void* /*edx*/, float dt)
+{
+   const bool alive = s_update(unit, nullptr, dt);
+   if (!s_attachments.empty()) drive(unit, dt);
+   if (!s_hidden.empty()) check_hidden(unit);
+   return alive;
+}
+
+// ---------------------------------------------------------------------------
+// Install
+// ---------------------------------------------------------------------------
+
+bool guard(const uint8_t* code, uintptr_t va, const char* what, const char* bytes, const char* mask)
+{
+   for (size_t i = 0; mask[i]; ++i)
+      if (mask[i] == 'x' && code[i] != (uint8_t)bytes[i]) {
+         install_log("[LuaAttach] NOT installed: unexpected code at 0x%08X (%s)", (unsigned)va, what);
+         return false;
+      }
+   return true;
+}
+
+bool s_installed = false;
+
+} // namespace
+
+void lua_attach_install(uintptr_t base)
+{
+   if (g_build != GameBuild::Steam) {
+      if (g_build != GameBuild::Unknown)
+         install_log("[LuaAttach] NOT installed: attach functions are mapped on Steam only");
+      return;
+   }
+   const GameAddrs* a = g_addr;
+   if (!a->soldier_update || !a->soldier_anim_find || !a->pbl_hash_table_find || !a->collision_remove ||
+       !a->collision_add_attached || !a->collision_add_soft || !a->collision_in_list || !a->damage_owner_ctor ||
+       !a->damageable_instant_death || !a->char_array_base || !a->max_chars || !g_soldier) {
+      install_log("[LuaAttach] NOT installed: addresses missing for this build");
+      return;
+   }
+   auto at = [&](uintptr_t va) { return static_cast<uint8_t*>(resolve(base, va)); };
+
+   // PUSH EBP / MOV EBP,ESP / AND ESP,-16 / SUB ESP,0x1D8 / PUSH ESI / PUSH EDI / MOV EDI,ECX
+   if (!guard(at(a->soldier_update), a->soldier_update, "EntitySoldier::Update",
+              "\x55\x8B\xEC\x83\xE4\xF0\x81\xEC\xD8\x01\x00\x00\x56\x57\x8B\xF9", "xxxxxxxxxxxxxxxx") ||
+       // PUSH ESI / MOV ESI,[count] / XOR EAX,EAX / TEST ESI,ESI / JLE / MOV EDX,table / CMP [EDX],ECX
+       !guard(at(a->soldier_anim_find), a->soldier_anim_find, "SoldierAnimationBank::FindAnimation",
+              "\x56\x8B\x35\x00\x00\x00\x00\x33\xC0\x85\xF6\x7E\x11\xBA\x00\x00\x00\x00\x39\x0A",
+              "xxx????xxxxxxx????xx") ||
+       // PUSH EBP / MOV EBP,ESP / MOV EDX,[EBP+0xC] / SAR EDX,1
+       !guard(at(a->pbl_hash_table_find), a->pbl_hash_table_find, "RedPose lookup", "\x55\x8B\xEC\x8B\x55\x0C\xD1\xFA",
+              "xxxxxxxx") ||
+       // JMP rel32 thunks
+       !guard(at(a->collision_remove), a->collision_remove, "RemoveFromCollisionManager", "\xE9", "x") ||
+       !guard(at(a->collision_add_attached), a->collision_add_attached, "AddAttachedToCollisionManager", "\xE9", "x") ||
+       !guard(at(a->collision_add_soft), a->collision_add_soft, "AddSoftToCollisionManager", "\xE9", "x") ||
+       // PUSH EBP / MOV EBP,ESP / MOV EAX,[EBP+8] / MOV [ECX],EAX / MOV EAX,[EBP+0xC] / MOV [ECX+4],EAX
+       !guard(at(a->damage_owner_ctor), a->damage_owner_ctor, "DamageOwner::DamageOwner",
+              "\x55\x8B\xEC\x8B\x45\x08\x89\x01\x8B\x45\x0C\x89\x41\x04", "xxxxxxxxxxxxxx") ||
+       // PUSH EBP / MOV EBP,ESP / PUSH EBX / PUSH ESI / MOV ESI,ECX / MOV EAX,[ESI+0xBC]
+       !guard(at(a->damageable_instant_death), a->damageable_instant_death, "Damageable::InstantDeath",
+              "\x55\x8B\xEC\x53\x56\x8B\xF1\x8B\x86\xBC\x00\x00\x00", "xxxxxxxxxxxxx"))
+      return;
+
+   s_findAnim     = reinterpret_cast<FindAnimFn>(at(a->soldier_anim_find));
+   s_poseFind     = reinterpret_cast<PoseFindFn>(at(a->pbl_hash_table_find));
+   s_collRemove   = reinterpret_cast<VoidThisFn>(at(a->collision_remove));
+   s_collAttached = reinterpret_cast<VoidThisFn>(at(a->collision_add_attached));
+   s_collSoft     = reinterpret_cast<VoidThisFn>(at(a->collision_add_soft));
+   s_collInList   = reinterpret_cast<BoolThisFn>(at(a->collision_in_list));
+   s_damageOwner  = reinterpret_cast<DamageOwnerFn>(at(a->damage_owner_ctor));
+   s_instantDeath = reinterpret_cast<InstantDeathFn>(at(a->damageable_instant_death));
+   s_update       = reinterpret_cast<UpdateFn>(at(a->soldier_update));
+
+   DetourTransactionBegin();
+   DetourUpdateThread(GetCurrentThread());
+   const LONG r = DetourAttach(&(PVOID&)s_update, hooked_soldier_update);
+   if (r != NO_ERROR || DetourTransactionCommit() != NO_ERROR) {
+      if (r != NO_ERROR) DetourTransactionAbort();
+      s_update = nullptr;
+      install_log("[LuaAttach] NOT installed: detouring failed (%ld)", (long)r);
+      return;
+   }
+   s_installed = true;
+   install_log("[LuaAttach] installed (EntitySoldier::Update 0x%08X)", (unsigned)a->soldier_update);
+}
+
+void lua_attach_uninstall()
+{
+   if (!s_installed) return;
+   DetourTransactionBegin();
+   DetourUpdateThread(GetCurrentThread());
+   DetourDetach(&(PVOID&)s_update, hooked_soldier_update);
+   DetourTransactionCommit();
+   s_installed = false;
+   lua_attach_reset();
+}
+
+bool lua_attach_available()
+{
+   return s_installed;
+}
+
+void lua_attach_reset()
+{
+   s_attachments.clear();
+   s_hidden.clear();
+   s_detachActive = false;
+}
+
+// ---------------------------------------------------------------------------
+// Lua
+// ---------------------------------------------------------------------------
+
+namespace {
+
+int arg_index(lua_State* L, int n)
+{
+   return g_lua.isnumber(L, n) ? g_lua.tointeger(L, n) : -1;
+}
+
+float arg_float(lua_State* L, int n)
+{
+   return g_lua.isnumber(L, n) ? g_lua.tonumber(L, n) : 0.0f;
+}
+
+int push_index_or_nil(lua_State* L, int index)
+{
+   if (index >= 0) g_lua.pushnumber(L, (float)index);
+   else g_lua.pushnil(L);
+   return 1;
+}
+
+// Placement given by the script: a shift and a turn of the victim, in its own axes.
+struct Placement {
+   float offset[3];
+   float yaw, pitch, roll;
+};
+
+// Validates and builds an attachment; false leaves *out untouched.
+bool build(int victimIndex, int holderIndex, const char* boneName, const char* animName, const Placement& at,
+           Attachment* out)
+{
+   __try {
+      const uintptr_t victim = unit_of(victimIndex);
+      const uintptr_t holder = unit_of(holderIndex);
+      if (!victim || !holder || victim == holder) return false;
+      if (*(uintptr_t*)(character_slot(victimIndex) + layout::Character::kVehicle)) return false;
+      if (soldier_state(victim) == kStateDead || soldier_state(holder) == kStateDead) return false;
+      const int animation = s_findAnim(pbl_hash(animName));
+      if (animation < 0) return false;
+
+      Attachment a = {};
+      a.victim      = victim;
+      a.holder      = holder;
+      a.victimIndex = victimIndex;
+      a.holderIndex = holderIndex;
+      a.bone        = boneName ? pbl_temp_hash(boneName) : 0;   // pose tables use PblTEMPHash, like AcklayFootBone
+      a.animation   = animation;
+      float turn[16];
+      rotation_ypr(at.yaw, at.pitch, at.roll, turn);
+      victim_side(victim - kControllable, at.offset, turn, a.pre);
+      translation(0.0f, 0.0f, 0.0f, a.local);
+      *out = a;
+      return true;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+}
+
+// Moves a held victim to another bone of the same holder. With keep, its place in the
+// world stays where it is now and follows the new bone from here on:
+// local' = local * oldBoneWorld * inverse(newBoneWorld).
+bool rebuild(Attachment& a, const char* boneName, const char* animName, const Placement& at, bool keep)
+{
+   __try {
+      const int animation = s_findAnim(pbl_hash(animName));
+      if (animation < 0) return false;
+      const uint32_t bone = boneName ? pbl_temp_hash(boneName) : 0;
+      if (keep) {
+         float oldPoint[16], newPoint[16], newInverse[16], t[16];
+         holder_point(a.holder, a.bone, oldPoint);
+         holder_point(a.holder, bone, newPoint);
+         inverse_rigid(newPoint, newInverse);
+         mul(a.local, oldPoint, t);
+         mul(t, newInverse, a.local);
+      } else {
+         float turn[16];
+         rotation_ypr(at.yaw, at.pitch, at.roll, turn);
+         victim_side(a.victim - kControllable, at.offset, turn, a.pre);
+         translation(0.0f, 0.0f, 0.0f, a.local);
+      }
+      a.bone      = bone;
+      a.animation = animation;
+      return true;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+}
+
+// The holder's axes (row-major: rows 0-2 are its x/y/z in world space).
+bool holder_axes(uintptr_t holder, float* out)
+{
+   __try {
+      const uintptr_t geometry = holder - kControllable + kGeometry;
+      std::memcpy(out, vslot<PtrThisFn>(geometry, kSlotGetMatrix)(geometry, nullptr), sizeof(float) * 16);
+      return true;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+}
+
+bool kill_guarded(int victimIndex, int killerIndex)
+{
+   __try {
+      const uintptr_t victim = unit_of(victimIndex);
+      if (!victim || soldier_state(victim) == kStateDead) return false;
+
+      alignas(4) uint8_t owner[0x1C] = {};   // DamageOwner, 7 dwords (InstantDeath copies them)
+      const uintptr_t killer = killerIndex >= 0 ? unit_of(killerIndex) : 0;
+      if (killer) {
+         const uintptr_t slot = character_slot(killerIndex);
+         s_damageOwner(owner, nullptr, (void*)slot, (void*)(killer - kControllable),
+                       *(int*)(slot + layout::Character::kTeam), *(void**)(killer + g_soldier->classPtr), nullptr,
+                       1.0f);
+      }
+      s_instantDeath(victim - kControllable + kDamageable, nullptr, owner, 0);
+      return true;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+}
+
+} // namespace
+
+// AttachCharacterToBone(victim, holder, bone, animation [, x, y, z [, yaw, pitch, roll]]) -> true, or nil
+int lua_AttachCharacterToBone(lua_State* L)
+{
+   if (!s_installed) { g_lua.pushnil(L); return 1; }
+   const int   victimIndex = arg_index(L, 1);
+   const int   holderIndex = arg_index(L, 2);
+   const char* bone        = g_lua.tolstring(L, 3, nullptr);
+   const char* animation   = g_lua.tolstring(L, 4, nullptr);
+   const Placement at      = {{arg_float(L, 5), arg_float(L, 6), arg_float(L, 7)},
+                              arg_float(L, 8), arg_float(L, 9), arg_float(L, 10)};
+   const bool  placed      = g_lua.gettop(L) >= 5 && g_lua.isnumber(L, 5);
+   if (victimIndex < 0 || holderIndex < 0 || !animation || !*animation) { g_lua.pushnil(L); return 1; }
+   if (bone && !*bone) bone = nullptr;
+
+   const uintptr_t victim = unit_of(victimIndex);
+   const uintptr_t holder = unit_of(holderIndex);
+   const int held = find_victim(victim);
+   if (held >= 0) {
+      // Already held: only its own holder may move it to another bone.
+      Attachment& a = s_attachments[(size_t)held];
+      if (a.holder != holder || !rebuild(a, bone, animation, at, !placed)) { g_lua.pushnil(L); return 1; }
+      g_lua.pushboolean(L, 1);
+      return 1;
+   }
+   // One holder per victim, and a held unit cannot hold.
+   if (find_victim(holder) >= 0 || find_holder(victim) >= 0) {
+      g_lua.pushnil(L);
+      return 1;
+   }
+   Attachment a{};
+   if (!build(victimIndex, holderIndex, bone, animation, at, &a)) { g_lua.pushnil(L); return 1; }
+   push_attachment(a);
+   g_lua.pushboolean(L, 1);
+   return 1;
+}
+
+// DetachCharacter(victim [, vx, vy, vz [, "holder"]]) -> true, or nil
+int lua_DetachCharacter(lua_State* L)
+{
+   if (!s_installed) { g_lua.pushnil(L); return 1; }
+   const int i = find_victim(unit_of(arg_index(L, 1)));
+   if (i < 0) { g_lua.pushnil(L); return 1; }
+   const bool  thrown = g_lua.gettop(L) >= 2 && g_lua.isnumber(L, 2);
+   float velocity[3]  = {arg_float(L, 2), arg_float(L, 3), arg_float(L, 4)};
+   const char* space  = g_lua.gettop(L) >= 5 ? g_lua.tolstring(L, 5, nullptr) : nullptr;
+   if (thrown && space && !_stricmp(space, "holder")) {
+      // x right, y up, z forward of the holder
+      float m[16];
+      if (holder_axes(s_attachments[(size_t)i].holder, m)) {
+         const float x = velocity[0], y = velocity[1], z = velocity[2];
+         for (int k = 0; k < 3; ++k) velocity[k] = x * m[0 + k] + y * m[4 + k] + z * m[8 + k];
+      }
+   }
+   release(i, Reason::Script, thrown ? velocity : nullptr);
+   g_lua.pushboolean(L, 1);
+   return 1;
+}
+
+// GetCharacterHolder(victim) -> holder character index, or nil
+int lua_GetCharacterHolder(lua_State* L)
+{
+   if (!s_installed) { g_lua.pushnil(L); return 1; }
+   const int i = find_victim(unit_of(arg_index(L, 1)));
+   return push_index_or_nil(L, i >= 0 ? s_attachments[(size_t)i].holderIndex : -1);
+}
+
+// GetAttachedCharacter(holder) -> the character it holds, or nil
+int lua_GetAttachedCharacter(lua_State* L)
+{
+   if (!s_installed) { g_lua.pushnil(L); return 1; }
+   const int i = find_holder(unit_of(arg_index(L, 1)));
+   return push_index_or_nil(L, i >= 0 ? s_attachments[(size_t)i].victimIndex : -1);
+}
+
+// GetObjectCharacter(object) -> the character whose unit that object is, or nil
+int lua_GetObjectCharacter(lua_State* L)
+{
+   if (!s_installed) { g_lua.pushnil(L); return 1; }
+   const uintptr_t object = (uintptr_t)g_lua.touserdata(L, 1);
+   return push_index_or_nil(L, object ? index_of(object + kControllable) : -1);
+}
+
+// KillCharacter(victim [, killer [, hide]]) -> true, or nil
+int lua_KillCharacter(lua_State* L)
+{
+   if (!s_installed) { g_lua.pushnil(L); return 1; }
+   const int  victimIndex = arg_index(L, 1);
+   const int  killerIndex = arg_index(L, 2);
+   const bool hide        = g_lua.gettop(L) >= 3 && g_lua.toboolean(L, 3);
+   const uintptr_t victim = unit_of(victimIndex);
+   const int i = find_victim(victim);
+   if (i >= 0) release(i, Reason::Killed, nullptr);
+   if (!kill_guarded(victimIndex, killerIndex)) { g_lua.pushnil(L); return 1; }
+   if (hide && hide_guarded(victim)) s_hidden.push_back(HiddenBody{victim, 4});
+   g_lua.pushboolean(L, 1);
+   return 1;
+}
+
+// GetCharacterDetachReason() -> why, inside an OnCharacterDetached callback
+int lua_GetCharacterDetachReason(lua_State* L)
+{
+   if (!s_detachActive) { g_lua.pushnil(L); return 1; }
+   const char* why = kReasonNames[(int)s_detachReason];
+   g_lua.pushlstring(L, why, std::strlen(why));
+   return 1;
+}
