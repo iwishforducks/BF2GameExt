@@ -3,7 +3,7 @@
 #include "util/ini_state.hpp"
 #include "lua_funcs.hpp"
 #include "lua_combo.hpp"
-#include "lua_attach.hpp"
+#include "character/lua_character.hpp"
 #include "lua_hooks.hpp"
 #include "core/resolve.hpp"
 #include "core/game_addrs.hpp"
@@ -1833,43 +1833,9 @@ void register_lua_functions(lua_State* L)
       lua_register_func(L, "SetCharacterComboState", lua_SetCharacterComboState);
       lua_register_func(L, "GetComboAttackHitId",    lua_GetComboAttackHitId);
    }
-   // Holding characters on bones (lua_attach.cpp), likewise only where installed.
-   lua_attach_reset();
-   if (lua_attach_available()) {
-      lua_register_func(L, "AttachCharacterToBone",    lua_AttachCharacterToBone);
-      lua_register_func(L, "DetachCharacter",          lua_DetachCharacter);
-      lua_register_func(L, "GetCharacterHolder",       lua_GetCharacterHolder);
-      lua_register_func(L, "GetAttachedCharacter",     lua_GetAttachedCharacter);
-      lua_register_func(L, "GetObjectCharacter",       lua_GetObjectCharacter);
-      lua_register_func(L, "KillCharacter",            lua_KillCharacter);
-      lua_register_func(L, "GetCharacterDetachReason", lua_GetCharacterDetachReason);
-      lua_register_func(L, "GetCharacterStance",       lua_GetCharacterStance);
-      lua_register_func(L, "GetCharacterFacing",       lua_GetCharacterFacing);
-      if (lua_input_available())
-         lua_register_func(L, "SetCharacterButton",    lua_SetCharacterButton);
-      if (lua_camera_available())
-         lua_register_func(L, "SetCharacterCameraTrack", lua_SetCharacterCameraTrack);
-      if (lua_hit_reactions_available())
-         lua_register_func(L, "SetCharacterHitReactions", lua_SetCharacterHitReactions);
-      if (lua_energy_available()) {
-         lua_register_func(L, "GetCharacterEnergy",    lua_GetCharacterEnergy);
-         lua_register_func(L, "SetCharacterEnergy",    lua_SetCharacterEnergy);
-         lua_register_func(L, "AddCharacterEnergy",    lua_AddCharacterEnergy);
-      }
-      lua_register_func(L, "GetCharacterPosition",     lua_GetCharacterPosition);
-      if (lua_explosion_available())
-         lua_register_func(L, "CreateExplosion",       lua_CreateExplosion);
-      lua_register_func(L, "PushObject",               lua_PushObject);
-      lua_register_func(L, "GetCharacterAim",          lua_GetCharacterAim);
-      if (lua_objects_available()) {
-         lua_register_func(L, "GetObjectsInRange",     lua_GetObjectsInRange);
-         lua_register_func(L, "DamageObject",          lua_DamageObject);
-      }
-      if (lua_flight_available()) {
-         lua_register_func(L, "LaunchCharacter",       lua_LaunchCharacter);
-         lua_register_func(L, "GetCharacterImpactInfo", lua_GetCharacterImpactInfo);
-      }
-   }
+   // Character functions (lua/character/), likewise only where installed.
+   lua_character_reset();
+   lua_character_register(L);
 
    // Detection table for scripts. GameExt is a table (still truthy, so the
    // classic `if GameExt then ... end` presence check keeps working) that

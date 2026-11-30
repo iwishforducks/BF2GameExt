@@ -48,7 +48,7 @@
 #include "entity/damage_effect_requires_pilot.hpp"
 #include "entity/acklay_features.hpp"
 #include "lua/lua_combo.hpp"
-#include "lua/lua_attach.hpp"
+#include "lua/character/lua_character.hpp"
 #include "entity/flyer_carrier_fixes.hpp"
 #include "util/sound_diag.hpp"
 #include "util/game_log_lock.hpp"
@@ -403,7 +403,7 @@ static void install_patches_impl(uintptr_t exe_base, const char* ini_path)
    damage_effect_requires_pilot_install(exe_base); // after odf_gameext_props: its ODF listeners; Detours .text
    acklay_features_install(exe_base);         // after odf_gameext_props: its ODF listeners; byte-patches and Detours .text - needs the RW window
    lua_combo_install(exe_base);               // rewrites CALL rel32s and Detours .text - needs the RW window
-   lua_attach_install(exe_base);              // Detours .text - needs the RW window
+   lua_character_install(exe_base);           // Detours .text - needs the RW window
    hero_team_switch_fix_install(exe_base);    // byte-patches .text — needs the RW window
    command_post_null_fix_install(exe_base);
    matrix_basis_fix_install(exe_base);

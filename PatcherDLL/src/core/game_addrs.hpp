@@ -3376,7 +3376,7 @@ namespace steam {
    constexpr uintptr_t melee_ctor_vtable_store   = 0x006882A9;
    constexpr uintptr_t weapon_melee_vtable       = 0x007B1578;
 
-   // ---- Holding a character on another's bone (lua/lua_attach.cpp) ----------------
+   // ---- Holding a character on another's bone (lua/character/) -------------------
 
    // EntitySoldier::Update(float): thiscall on the Controllable (soldier+0x240), RET 4.
    constexpr uintptr_t soldier_update            = 0x004E8920;

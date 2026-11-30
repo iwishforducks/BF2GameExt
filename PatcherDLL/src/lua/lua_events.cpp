@@ -2,7 +2,7 @@
 #include "lua_events.hpp"
 #include "lua_funcs.hpp"
 #include "lua_combo.hpp"
-#include "lua_attach.hpp"
+#include "character/lua_character.hpp"
 #include "core/resolve.hpp"
 #include "core/game_addrs.hpp"
 #include "core/game_build.hpp"
@@ -53,9 +53,9 @@ static const LuaEventDef kEvents[] = {
    // combo attack reached a victim that did not deflect it (attacker, victim).
    { "ComboStateEnter",      LuaEventFamily::CharacterGameObject, lua_combo_available },
    { "ComboAttackHit",       LuaEventFamily::CharacterGameObject, lua_combo_available },
-   // lua_attach.cpp: a held character was let go (victim, holder unit).
-   { "CharacterDetached",    LuaEventFamily::CharacterGameObject, lua_attach_available },
-   // lua_attach.cpp: a character sent off with LaunchCharacter ran into an object
+   // character/attach.cpp: a held character was let go (victim, holder unit).
+   { "CharacterDetached",    LuaEventFamily::CharacterGameObject, lua_character_available },
+   // character/flight.cpp: a character sent off with LaunchCharacter ran into an object
    // (character, object), or came down (character, nil).
    { "CharacterImpact",      LuaEventFamily::CharacterGameObject, lua_flight_available },
    { "CharacterLanded",      LuaEventFamily::CharacterGameObject, lua_flight_available },

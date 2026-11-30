@@ -13,6 +13,9 @@
     <Filter Include="lua">
       <UniqueIdentifier>{B2C3D4E5-F6A7-8901-BCDE-F12345678901}</UniqueIdentifier>
     </Filter>
+    <Filter Include="lua\character">
+      <UniqueIdentifier>{0B7E5C2A-4D3F-4E8A-9C61-7A2F3D5B8E14}</UniqueIdentifier>
+    </Filter>
     <Filter Include="debug_commands">
       <UniqueIdentifier>{C3D4E5F6-A7B8-9012-CDEF-123456789012}</UniqueIdentifier>
     </Filter>
@@ -133,8 +136,11 @@
     <ClInclude Include="src\lua\lua_combo.hpp">
       <Filter>lua</Filter>
     </ClInclude>
-    <ClInclude Include="src\lua\lua_attach.hpp">
-      <Filter>lua</Filter>
+    <ClInclude Include="src\lua\character\character_internal.hpp">
+      <Filter>lua\character</Filter>
+    </ClInclude>
+    <ClInclude Include="src\lua\character\lua_character.hpp">
+      <Filter>lua\character</Filter>
     </ClInclude>
     <ClInclude Include="src\debug_commands\command_registry.hpp">
       <Filter>debug_commands</Filter>
@@ -471,8 +477,32 @@
     <ClCompile Include="src\lua\lua_combo.cpp">
       <Filter>lua</Filter>
     </ClCompile>
-    <ClCompile Include="src\lua\lua_attach.cpp">
-      <Filter>lua</Filter>
+    <ClCompile Include="src\lua\character\attach.cpp">
+      <Filter>lua\character</Filter>
+    </ClCompile>
+    <ClCompile Include="src\lua\character\character_common.cpp">
+      <Filter>lua\character</Filter>
+    </ClCompile>
+    <ClCompile Include="src\lua\character\controls.cpp">
+      <Filter>lua\character</Filter>
+    </ClCompile>
+    <ClCompile Include="src\lua\character\damage.cpp">
+      <Filter>lua\character</Filter>
+    </ClCompile>
+    <ClCompile Include="src\lua\character\energy.cpp">
+      <Filter>lua\character</Filter>
+    </ClCompile>
+    <ClCompile Include="src\lua\character\flight.cpp">
+      <Filter>lua\character</Filter>
+    </ClCompile>
+    <ClCompile Include="src\lua\character\hit_reactions.cpp">
+      <Filter>lua\character</Filter>
+    </ClCompile>
+    <ClCompile Include="src\lua\character\lua_character.cpp">
+      <Filter>lua\character</Filter>
+    </ClCompile>
+    <ClCompile Include="src\lua\character\queries.cpp">
+      <Filter>lua\character</Filter>
     </ClCompile>
     <ClCompile Include="src\debug_commands\debug_command.cpp">
       <Filter>debug_commands</Filter>
