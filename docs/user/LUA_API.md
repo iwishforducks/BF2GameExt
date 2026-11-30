@@ -293,6 +293,42 @@ Things to know:
 - **Single player and host only.** Holding isn't networked: the victim is placed by the
   machine that called the function.
 
+## Character Controls
+
+Lets a script press a unit's buttons, the way a player would, to make an AI use moves it
+never picks on its own. Steam only for now, like the functions above.
+
+| Function | Description | Since |
+|----------|-------------|-------|
+| `SetCharacterButton(charIndex, button, action [, seconds])` | Drives one button of the unit, over whatever its AI or player presses. `button` is `"Fire"`, `"FireSecondary"`, `"Reload"`, `"Jump"`, `"Crouch"` or `"Sprint"`. `action` is `"press"` (one press), `"hold"` (down for `seconds`), `"block"` (kept up for `seconds`, so the AI's own presses don't get through) or `"release"` (ends the override now). `seconds` defaults to 0.5. A new call for the same button replaces the old one. Returns true, or nil if the unit is missing or the button or action is unknown. | 1.2.0 |
+| `GetCharacterStance(charIndex)` | The unit's soldier state: `"stand"`, `"crouch"`, `"prone"`, `"sprint"`, `"jump"`, `"roll"`, `"jet_jump"`, `"jet_hover"`, `"fall"`, `"fly"`, `"tumble"`, `"bounce"`, `"fly_recover"`, `"tumble_recover"`, `"choke"`, `"dead"`, `"hero_flee"`, `"pilot"`, `"passenger"` or `"slide"`. Nil if the character has no unit. | 1.2.0 |
+| `GetCharacterFacing(charIndex)` | The unit's forward direction, `x, y, z`. Nil if the character has no unit. | 1.2.0 |
+| `GetCharacterPosition(charIndex)` | The unit's origin (its feet), `x, y, z`. Stock `GetWorldPosition` gives the collision centre instead. Nil if the character has no unit. | 1.2.0 |
+| `CreateExplosion(class, x, y, z [, owner])` | Sets off an explosion class the level has loaded (an explosion ODF) at a point, with its damage, push, shake, effect and sound. Kills and damage are credited to the `owner` character. Use it to put a melee move's area effect where it lands: a combo's `PlayExplosion()` always goes off at the unit's feet. Returns true, or nil if the class isn't loaded. | 1.2.0 |
+| `SetCharacterCameraTrack(charIndex [, track])` | For a player: with `track` true (the default) the camera stops where it is and turns to follow their unit, the engine's death camera, as props with `TrackDeathOnAttach` use. With `track` false the normal chase camera comes back. Useful while the player is carried or thrown, when the chase camera would swing with the unit. Returns true, or nil if the character isn't a player or has no unit. | 1.2.0 |
+
+```lua
+-- An AI creature charges: hold Sprint, then press Fire once it is actually sprinting
+-- (a combo transition on Posture("Sprint") + Fire).
+SetCharacterButton(rancor, "Sprint", "hold", 1.0)
+-- ... a few timer ticks later:
+if GetCharacterStance(rancor) == "sprint" then
+    SetCharacterButton(rancor, "Fire", "press")
+end
+```
+
+Things to know:
+
+- **Presses read as real ones.** The override runs the engine's own button logic, so
+  holds, taps and presses behave as they do for a player: a combo's `Button("Fire",
+  "Press")` sees one press, and Sprint needs the unit running forward like anyone else.
+- **It applies before the unit's update**, after its AI or player has written the frame's
+  buttons, so it wins for the frames it lasts and then hands the button back.
+- **Host only.** Use it on AI units, which only exist on the host. The camera switch acts on
+  the machine it runs on, so in multiplayer only the host's own player is affected.
+- **The death camera ends itself on death.** A tracked player who then dies just stays on the
+  death camera, as after any death; only a player who survives needs `track` false.
+
 ## Loading Screen
 
 | Function | Description | Since |

@@ -71,6 +71,21 @@ using PtrThisFn      = const void*(__fastcall*)(uintptr_t self, void* edx);
 using PtrArgFn       = void(__fastcall*)(uintptr_t self, void* edx, const void* arg);
 using UpdateFn       = bool(__fastcall*)(uintptr_t self, void* edx, float dt);
 using PushFn         = void(__fastcall*)(uintptr_t self, void* edx, const float* dir, float speed, bool set);
+// Trackable::TrackDeath(int player, Character* killer), thiscall, RET 8.
+using TrackDeathFn   = void(__fastcall*)(uintptr_t trackable, void* edx, int player, void* killer);
+// Tracker::SetTrackable(Trackable*, int player): __fastcall(ECX, EDX).
+using SetTrackableFn = void(__fastcall*)(uintptr_t trackable, int player);
+TrackDeathFn   s_trackDeath   = nullptr;
+SetTrackableFn s_setTrackable = nullptr;
+// The soldier's Trackable, Controllable-relative (EntityPropAnimated: LEA ECX,[soldier+0x258]
+// = Controllable+0x18), and Character::mPlayerId (stock IsCharacterHuman reads +0x130).
+constexpr uint32_t kTrackable      = 0x18;
+constexpr uint32_t kCharPlayerId   = 0x130;
+// ExplosionClass::CreateExplosion(const PblVector3&, const DamageOwner&, bool, int), RET 0x10.
+using CreateExplosionFn = void(__fastcall*)(void* cls, void* edx, const float* pos, const void* owner, bool flying,
+                                            int collType);
+CreateExplosionFn s_createExplosion = nullptr;
+uintptr_t         s_explosionList   = 0;
 using FindAnimFn     = int(__fastcall*)(uint32_t hash);
 using PoseFindFn     = const float*(__cdecl*)(const void* table, int size, uint32_t hash);
 using PilotInfoFn    = void(__fastcall*)(uintptr_t self, void* edx, const float* matrix, const float* velocity,
@@ -446,8 +461,102 @@ void check_hidden(uintptr_t unit)
    }
 }
 
+// ---------------------------------------------------------------------------
+// Button overrides (SetCharacterButton)
+// ---------------------------------------------------------------------------
+
+// The Controllable's Triggers, one 32-bit bitfield each (WeaponMelee::GetButton at
+// 0x0068B2C0 reads them off its owner at these offsets).
+struct ButtonName {
+   const char* name;
+   uint32_t    offset;
+};
+const ButtonName kButtons[] = {
+   {"Fire", 0x38}, {"FireSecondary", 0x3C}, {"Reload", 0x40},
+   {"Jump", 0x44}, {"Crouch", 0x48},        {"Sprint", 0x4C},
+};
+
+enum class ButtonMode { Press, Hold, Block };
+
+struct ButtonOverride {
+   uintptr_t  unit;
+   int        charIndex;
+   uint32_t   offset;
+   ButtonMode mode;
+   float      timeLeft;
+   uint32_t   state;     // the trigger as this override drives it
+   bool       seeded;    // state holds a trigger (else it's taken from the controller's)
+   int        updates;
+};
+std::vector<ButtonOverride> s_buttons;
+
+uintptr_t s_triggerUpdate = 0;
+
+// Trigger::Update(dt, down): ECX = trigger, dt in XMM1, down pushed, RET 4.
+void trigger_update(uint32_t* trigger, float dt, bool down)
+{
+   const uintptr_t fn = s_triggerUpdate;
+   const int pushed = down ? 1 : 0;
+   __asm {
+      movss xmm1, dt
+      push  pushed
+      mov   ecx, trigger
+      call  fn
+   }
+}
+
+// Runs before the soldier's own update, after the controllers (AI and players) have
+// written their buttons for the frame (ControllerManager::Update comes before the
+// entity threads in GameLoop). The override keeps its own copy of the trigger and
+// steps that, so a held button stays held instead of the controller's write turning
+// it into a new press every frame.
+bool apply_one(ButtonOverride& o, float dt)
+{
+   uint32_t* trigger = (uint32_t*)(o.unit + o.offset);
+   if (!o.seeded) {
+      o.state  = *trigger;
+      o.seeded = true;
+   }
+   *trigger = o.state;
+   bool down = false;
+   bool done = false;
+   switch (o.mode) {
+   case ButtonMode::Press: down = o.updates == 0; done = o.updates >= 1; break;
+   case ButtonMode::Hold:  down = o.timeLeft > 0.0f; done = !down; break;
+   case ButtonMode::Block: down = false; done = o.timeLeft <= 0.0f; break;
+   }
+   trigger_update(trigger, dt, down);
+   o.state = *trigger;
+   o.timeLeft -= dt;
+   ++o.updates;
+   return done;
+}
+
+bool apply_guarded(ButtonOverride& o, float dt)
+{
+   __try {
+      return apply_one(o, dt);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return true;
+   }
+}
+
+void apply_buttons(uintptr_t unit, float dt)
+{
+   for (size_t i = 0; i < s_buttons.size();) {
+      ButtonOverride& o = s_buttons[i];
+      if (o.unit != unit) {
+         ++i;
+         continue;
+      }
+      if (unit_of(o.charIndex) != unit || apply_guarded(o, dt)) s_buttons.erase(s_buttons.begin() + (ptrdiff_t)i);
+      else ++i;
+   }
+}
+
 bool __fastcall hooked_soldier_update(uintptr_t unit, void* /*edx*/, float dt)
 {
+   if (!s_buttons.empty()) apply_buttons(unit, dt);
    const bool alive = s_update(unit, nullptr, dt);
    if (!s_attachments.empty()) drive(unit, dt);
    if (!s_hidden.empty()) check_hidden(unit);
@@ -519,6 +628,29 @@ void lua_attach_install(uintptr_t base)
    s_damageOwner  = reinterpret_cast<DamageOwnerFn>(at(a->damage_owner_ctor));
    s_instantDeath = reinterpret_cast<InstantDeathFn>(at(a->damageable_instant_death));
    s_update       = reinterpret_cast<UpdateFn>(at(a->soldier_update));
+   // PUSH EBP / MOV EBP,ESP / PUSH ESI / MOV ESI,ECX / PUSH EDI / MOV EDI,[ESI]
+   // (Trigger::Update; SetCharacterButton is left out without it)
+   if (a->trigger_update && guard(at(a->trigger_update), a->trigger_update, "Trigger::Update",
+                                  "\x55\x8B\xEC\x56\x8B\xF1\x57\x8B\x3E", "xxxxxxxxx"))
+      s_triggerUpdate = (uintptr_t)at(a->trigger_update);
+   // PUSH EBP / MOV EBP,ESP / PUSH [EBP+0xC] / MOV EDX,[EBP+8] / CALL   (Trackable::TrackDeath)
+   // PUSH EBP / MOV EBP,ESP / PUSH ECX / PUSH ESI / MOV ESI,EDX / PUSH EDI / MOV EDI,ECX
+   //                                                                    (Tracker::SetTrackable)
+   // PUSH EBP / MOV EBP,ESP / AND ESP,-16 / MOV EAX,FS:[0]   (ExplosionClass::CreateExplosion)
+   if (a->explosion_create && a->explosion_class_list &&
+       guard(at(a->explosion_create), a->explosion_create, "ExplosionClass::CreateExplosion",
+             "\x55\x8B\xEC\x83\xE4\xF0\x64\xA1\x00\x00\x00\x00", "xxxxxxxxxxxx")) {
+      s_createExplosion = reinterpret_cast<CreateExplosionFn>(at(a->explosion_create));
+      s_explosionList   = (uintptr_t)at(a->explosion_class_list);
+   }
+   if (a->trackable_track_death && a->tracker_set_trackable &&
+       guard(at(a->trackable_track_death), a->trackable_track_death, "Trackable::TrackDeath",
+             "\x55\x8B\xEC\xFF\x75\x0C\x8B\x55\x08\xE8", "xxxxxxxxxx") &&
+       guard(at(a->tracker_set_trackable), a->tracker_set_trackable, "Tracker::SetTrackable",
+             "\x55\x8B\xEC\x51\x56\x8B\xF2\x57\x8B\xF9", "xxxxxxxxxx")) {
+      s_trackDeath   = reinterpret_cast<TrackDeathFn>(at(a->trackable_track_death));
+      s_setTrackable = reinterpret_cast<SetTrackableFn>(at(a->tracker_set_trackable));
+   }
 
    DetourTransactionBegin();
    DetourUpdateThread(GetCurrentThread());
@@ -549,10 +681,16 @@ bool lua_attach_available()
    return s_installed;
 }
 
+bool lua_input_available()
+{
+   return s_installed && s_triggerUpdate;
+}
+
 void lua_attach_reset()
 {
    s_attachments.clear();
    s_hidden.clear();
+   s_buttons.clear();
    s_detachActive = false;
 }
 
@@ -786,4 +924,214 @@ int lua_GetCharacterDetachReason(lua_State* L)
    const char* why = kReasonNames[(int)s_detachReason];
    g_lua.pushlstring(L, why, std::strlen(why));
    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Controls
+// ---------------------------------------------------------------------------
+
+// SetCharacterButton(charIndex, button, action [, seconds]) -> true, or nil
+//   action "press" (one press), "hold" (down for seconds), "block" (up for seconds),
+//   "release" (end this button's override now)
+int lua_SetCharacterButton(lua_State* L)
+{
+   if (!lua_input_available()) { g_lua.pushnil(L); return 1; }
+   const int   charIndex = arg_index(L, 1);
+   const char* button    = g_lua.tolstring(L, 2, nullptr);
+   const char* action    = g_lua.tolstring(L, 3, nullptr);
+   const float seconds   = g_lua.gettop(L) >= 4 && g_lua.isnumber(L, 4) ? arg_float(L, 4) : 0.5f;
+   const uintptr_t unit  = unit_of(charIndex);
+   if (!unit || !button || !action) { g_lua.pushnil(L); return 1; }
+
+   uint32_t offset = 0;
+   for (const ButtonName& b : kButtons)
+      if (!_stricmp(button, b.name)) offset = b.offset;
+   if (!offset) { g_lua.pushnil(L); return 1; }
+
+   ButtonMode mode;
+   if (!_stricmp(action, "press")) mode = ButtonMode::Press;
+   else if (!_stricmp(action, "hold")) mode = ButtonMode::Hold;
+   else if (!_stricmp(action, "block")) mode = ButtonMode::Block;
+   else if (!_stricmp(action, "release")) mode = (ButtonMode)-1;
+   else { g_lua.pushnil(L); return 1; }
+
+   // One override per button: a new one replaces the old, carrying on from the
+   // trigger the old one left, so hold -> press reads as a release and a new press.
+   ButtonOverride o{};
+   for (size_t i = 0; i < s_buttons.size(); ++i)
+      if (s_buttons[i].unit == unit && s_buttons[i].offset == offset) {
+         o.state   = s_buttons[i].state;
+         o.seeded  = s_buttons[i].seeded;
+         s_buttons.erase(s_buttons.begin() + (ptrdiff_t)i);
+         break;
+      }
+   if (mode == (ButtonMode)-1) { g_lua.pushboolean(L, 1); return 1; }
+
+   o.unit      = unit;
+   o.charIndex = charIndex;
+   o.offset    = offset;
+   o.mode      = mode;
+   o.timeLeft  = seconds;
+   s_buttons.push_back(o);
+   g_lua.pushboolean(L, 1);
+   return 1;
+}
+
+namespace {
+
+const char* const kStances[] = {
+   "stand", "crouch", "prone", "sprint", "jump", "roll", "jet_jump", "jet_hover", "fall", "fly",
+   "tumble", "bounce", "fly_recover", "tumble_recover", "choke", "dead", "hero_flee", "pilot",
+   "passenger", "slide",
+};
+
+int stance_guarded(uintptr_t unit)
+{
+   __try {
+      return soldier_state(unit);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return -1;
+   }
+}
+
+} // namespace
+
+// GetCharacterStance(charIndex) -> "stand", "sprint", ... or nil
+int lua_GetCharacterStance(lua_State* L)
+{
+   if (!s_installed) { g_lua.pushnil(L); return 1; }
+   const uintptr_t unit = unit_of(arg_index(L, 1));
+   const int state = unit ? stance_guarded(unit) : -1;
+   if (state < 0 || state >= (int)(sizeof(kStances) / sizeof(kStances[0]))) { g_lua.pushnil(L); return 1; }
+   g_lua.pushlstring(L, kStances[state], std::strlen(kStances[state]));
+   return 1;
+}
+
+// GetCharacterFacing(charIndex) -> x, y, z of the unit's forward axis, or nil
+int lua_GetCharacterFacing(lua_State* L)
+{
+   if (!s_installed) { g_lua.pushnil(L); return 1; }
+   const uintptr_t unit = unit_of(arg_index(L, 1));
+   float m[16];
+   if (!unit || !holder_axes(unit, m)) { g_lua.pushnil(L); return 1; }
+   g_lua.pushnumber(L, m[8]);
+   g_lua.pushnumber(L, m[9]);
+   g_lua.pushnumber(L, m[10]);
+   return 3;
+}
+
+// ---------------------------------------------------------------------------
+// Camera
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool camera_guarded(int charIndex, bool track)
+{
+   __try {
+      const uintptr_t slot = character_slot(charIndex);
+      const uintptr_t unit = unit_of(charIndex);
+      if (!slot || !unit) return false;
+      const int player = *(int*)(slot + kCharPlayerId);
+      if (player < 0) return false;
+      // Track: the engine's death camera, which stays put and turns to follow the unit
+      // (what TrackDeathOnAttach props do). Chase: the normal camera again.
+      if (track) s_trackDeath(unit + kTrackable, nullptr, player, nullptr);
+      else s_setTrackable(unit + kTrackable, player);
+      return true;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+}
+
+} // namespace
+
+// SetCharacterCameraTrack(charIndex, track) -> true, or nil
+int lua_SetCharacterCameraTrack(lua_State* L)
+{
+   if (!s_installed || !s_trackDeath || !s_setTrackable) { g_lua.pushnil(L); return 1; }
+   const int  charIndex = arg_index(L, 1);
+   const bool track     = g_lua.gettop(L) < 2 || g_lua.toboolean(L, 2);
+   if (!camera_guarded(charIndex, track)) { g_lua.pushnil(L); return 1; }
+   g_lua.pushboolean(L, 1);
+   return 1;
+}
+
+bool lua_camera_available()
+{
+   return s_installed && s_trackDeath && s_setTrackable;
+}
+
+// ---------------------------------------------------------------------------
+// Explosions and positions
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void* find_explosion_class(uint32_t hash)
+{
+   __try {
+      for (uintptr_t node = *(uintptr_t*)s_explosionList; node; node = *(uintptr_t*)(node + 4)) {
+         const uintptr_t cls = *(uintptr_t*)(node + 0xC);
+         if (!cls) break;
+         if (*(uint32_t*)(cls + 0x18) == hash) return (void*)cls;
+      }
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+   }
+   return nullptr;
+}
+
+bool explode_guarded(void* cls, const float* pos, int ownerIndex)
+{
+   __try {
+      alignas(4) uint8_t owner[0x1C] = {};   // DamageOwner, as KillCharacter builds it
+      const uintptr_t unit = ownerIndex >= 0 ? unit_of(ownerIndex) : 0;
+      if (unit) {
+         const uintptr_t slot = character_slot(ownerIndex);
+         s_damageOwner(owner, nullptr, (void*)slot, (void*)(unit - kControllable),
+                       *(int*)(slot + layout::Character::kTeam), *(void**)(unit + g_soldier->classPtr), nullptr,
+                       1.0f);
+      }
+      s_createExplosion(cls, nullptr, pos, owner, false, 0);
+      return true;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+}
+
+} // namespace
+
+// CreateExplosion(class, x, y, z [, owner]) -> true, or nil
+int lua_CreateExplosion(lua_State* L)
+{
+   if (!s_installed || !s_createExplosion) { g_lua.pushnil(L); return 1; }
+   const char* name = g_lua.tolstring(L, 1, nullptr);
+   if (!name || !*name || !g_lua.isnumber(L, 2) || !g_lua.isnumber(L, 3) || !g_lua.isnumber(L, 4)) {
+      g_lua.pushnil(L);
+      return 1;
+   }
+   const float pos[3]   = {arg_float(L, 2), arg_float(L, 3), arg_float(L, 4)};
+   const int   ownerIdx = arg_index(L, 5);
+   void* cls = find_explosion_class(pbl_hash(name));
+   if (!cls || !explode_guarded(cls, pos, ownerIdx)) { g_lua.pushnil(L); return 1; }
+   g_lua.pushboolean(L, 1);
+   return 1;
+}
+
+bool lua_explosion_available()
+{
+   return s_installed && s_createExplosion;
+}
+
+// GetCharacterPosition(charIndex) -> x, y, z of the unit's origin (its feet), or nil
+int lua_GetCharacterPosition(lua_State* L)
+{
+   if (!s_installed) { g_lua.pushnil(L); return 1; }
+   const uintptr_t unit = unit_of(arg_index(L, 1));
+   float m[16];
+   if (!unit || !holder_axes(unit, m)) { g_lua.pushnil(L); return 1; }
+   g_lua.pushnumber(L, m[12]);
+   g_lua.pushnumber(L, m[13]);
+   g_lua.pushnumber(L, m[14]);
+   return 3;
 }

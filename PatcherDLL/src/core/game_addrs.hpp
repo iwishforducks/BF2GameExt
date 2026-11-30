@@ -3394,6 +3394,19 @@ namespace steam {
    // thiscall on GameObject+0x140, RET 8.
    constexpr uintptr_t damage_owner_ctor         = 0x00488570;
    constexpr uintptr_t damageable_instant_death  = 0x004889D0;
+   // Player camera (SetCharacterCameraTrack). Trackable::TrackDeath(int player,
+   // Character* killer): thiscall on the soldier's Trackable (Controllable+0x18), RET 8;
+   // EntityPropAnimated's TrackDeathOnAttach calls it at 0x004DBD52. Tracker::SetTrackable(
+   // Trackable*, int player): __fastcall(ECX, EDX), plain RET; it puts the chase camera back.
+   constexpr uintptr_t trackable_track_death     = 0x00658640;
+   constexpr uintptr_t tracker_set_trackable     = 0x0065AAF0;
+   // Explosions (CreateExplosion). ExplosionClass::CreateExplosion(const PblVector3&,
+   // const DamageOwner&, bool flying, CollisionObjectType): thiscall, RET 0x10
+   // (WeaponMelee::EnterState's PlayExplosion calls it at 0x0068BDC0). The classes are a
+   // list: head node at [explosion_class_list], node +0xC = class, +4 = next; the class's
+   // name hash (PblHash) at +0x18 (ExplosionClass::Read's inlined Find at 0x0051CF9D).
+   constexpr uintptr_t explosion_create          = 0x0051DC10;
+   constexpr uintptr_t explosion_class_list      = 0x007EC574;
 
 } // namespace steam
 

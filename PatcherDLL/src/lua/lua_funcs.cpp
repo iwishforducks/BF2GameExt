@@ -1843,6 +1843,15 @@ void register_lua_functions(lua_State* L)
       lua_register_func(L, "GetObjectCharacter",       lua_GetObjectCharacter);
       lua_register_func(L, "KillCharacter",            lua_KillCharacter);
       lua_register_func(L, "GetCharacterDetachReason", lua_GetCharacterDetachReason);
+      lua_register_func(L, "GetCharacterStance",       lua_GetCharacterStance);
+      lua_register_func(L, "GetCharacterFacing",       lua_GetCharacterFacing);
+      if (lua_input_available())
+         lua_register_func(L, "SetCharacterButton",    lua_SetCharacterButton);
+      if (lua_camera_available())
+         lua_register_func(L, "SetCharacterCameraTrack", lua_SetCharacterCameraTrack);
+      lua_register_func(L, "GetCharacterPosition",     lua_GetCharacterPosition);
+      if (lua_explosion_available())
+         lua_register_func(L, "CreateExplosion",       lua_CreateExplosion);
    }
 
    // Detection table for scripts. GameExt is a table (still truthy, so the

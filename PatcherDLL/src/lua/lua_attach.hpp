@@ -67,3 +67,33 @@ int lua_GetAttachedCharacter(lua_State* L);
 int lua_GetObjectCharacter(lua_State* L);
 int lua_KillCharacter(lua_State* L);
 int lua_GetCharacterDetachReason(lua_State* L);
+
+// Controls, for driving a unit from a script (an AI's special moves, say).
+//   SetCharacterButton(charIndex, button, "press"|"hold"|"block"|"release" [, seconds])
+//   GetCharacterStance(charIndex)  -> "stand", "sprint", ... (the soldier state)
+//   GetCharacterFacing(charIndex)  -> x, y, z
+// A button override is applied just before the soldier's own update, after the AI or
+// player controller has written the frame's buttons, by stepping the engine's own
+// Trigger::Update (Steam 0x0043A950: ECX = trigger, dt in XMM1, bool pushed, RET 4) on
+// a copy of the trigger it keeps, so presses, holds and taps read as the engine's own.
+bool lua_input_available();
+int lua_SetCharacterButton(lua_State* L);
+int lua_GetCharacterStance(lua_State* L);
+int lua_GetCharacterFacing(lua_State* L);
+
+// Camera: SetCharacterCameraTrack(charIndex [, track]) switches a player's camera to the
+// engine's death camera (it stops and turns to follow the unit, as a TrackDeathOnAttach
+// prop does: Trackable::TrackDeath, Steam 0x00658640) or back to the chase camera
+// (Tracker::SetTrackable, 0x0065AAF0).
+bool lua_camera_available();
+int lua_SetCharacterCameraTrack(lua_State* L);
+
+// Explosions and positions:
+//   CreateExplosion(class, x, y, z [, owner]) sets off a loaded explosion class (an
+//   explosion ODF the level loaded) at a point, credited to the owner character
+//   (ExplosionClass::CreateExplosion, Steam 0x0051DC10).
+//   GetCharacterPosition(charIndex) -> x, y, z of the unit's origin, i.e. its feet
+//   (stock GetWorldPosition gives the collision centre).
+bool lua_explosion_available();
+int lua_CreateExplosion(lua_State* L);
+int lua_GetCharacterPosition(lua_State* L);
