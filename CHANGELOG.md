@@ -143,6 +143,16 @@ Scripts can check the running version through `GameExt.version` or
   and `GetCharacterPosition` gives a unit's origin. Steam only for now. See the [Lua API](docs/user/LUA_API.md#character-controls). `OnCharacterDetached` reports every release, including the automatic ones when
   either side dies. `GetObjectCharacter` turns a unit back into its character. Steam only
   for now. See the [Lua API](docs/user/LUA_API.md#holding-characters).
+- **Objects and launches from Lua** - `GetObjectsInRange` lists the objects around a point,
+  `DamageObject` damages any of them with kill credit, `PushObject` knocks a soldier back as
+  an explosion would, and `GetCharacterAim` gives a unit's aim including pitch.
+  `LaunchCharacter` throws a character in any direction so it flails, and `OnCharacterImpact`
+  and `OnCharacterLanded` (with `GetCharacterImpactInfo`) report what it hits on the way and
+  where it comes down. `CreateExplosion` with no owner now does its damage (it carried a zero
+  damage multiplier). Steam only for now. See the [Lua API](docs/user/LUA_API.md#objects-and-launches).
+- **`SetCharacterHitReactions`** - Turns a unit's hit flinch off (or back on) for the rest of
+  its life, without touching damage. A creature holding a soldier no longer shakes it about
+  every time it is shot. Steam only for now. See the [Lua API](docs/user/LUA_API.md#character-controls).
 - **`dualcannon` weapon class** - A `cannon` with a second gun in the soldier's other
   hand (`OffhandGeometryName`, `OffhandHardPoint`, `OffhandFirePointName`) that fires
   from each gun in turn, per trigger pull or within a salvo (`AlternateMode`). Each gun

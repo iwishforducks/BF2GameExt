@@ -86,6 +86,36 @@ using CreateExplosionFn = void(__fastcall*)(void* cls, void* edx, const float* p
                                             int collType);
 CreateExplosionFn s_createExplosion = nullptr;
 uintptr_t         s_explosionList   = 0;
+// CollisionManager::GetObjectsInRange: ECX = centre, EDX = out, radius in XMM1, then
+// (max, ignore, filter) pushed; the caller pops them.
+uintptr_t s_objectsInRange = 0;
+// Damageable::ApplyDamage(const DamageDesc&, unsigned flags), thiscall, RET 8.
+using ApplyDamageFn = bool(__fastcall*)(uintptr_t damageable, void* edx, const void* desc, uint32_t flags);
+ApplyDamageFn s_applyDamage = nullptr;
+// EntitySoldier::Fly() on the entity: SetState(FLY), the flailing state explosions knock
+// soldiers into.
+using FlyFn = void(__fastcall*)(uintptr_t entity, void* edx);
+FlyFn s_fly = nullptr;
+// EntitySoldier::CollisionCallback(const CollisionResult*, CollisionObject* other,
+// Restrictor*) on the entity, RET 0xC (Detours trampoline).
+using CollisionCallbackFn = bool(__fastcall*)(uintptr_t entity, void* edx, const void* result, uintptr_t other,
+                                              void* restrictor);
+CollisionCallbackFn s_collisionCallback = nullptr;
+// CollisionObject::GetGameObject at +0x38 (the soldier's CollisionCallback calls it on
+// the other object first thing).
+constexpr uint32_t kSlotCollGameObject = 0x38;
+// Controllable::mEyeDir, the aim direction (aim assist reads it there too).
+constexpr uint32_t kAimDir = 0xE8;
+// DamageDesc: DamageOwner (0x1C), mBaseValue, mHealthScale[8], mShieldScale.
+constexpr size_t kDamageDescBytes = 0x44;
+// Collision types for GetObjectsInRange: soft (soldiers), rigid (vehicles), static
+// (buildings, props) and attached.
+constexpr int kRangeFilter = 0x02 | 0x08 | 0x10 | 0x20;
+// SoldierAnimator::SetDamageDir(DAMAGEDIR), thiscall, RET 4 (Detours trampoline), and its
+// m_eLastHitDir (the death animation's direction).
+using SetDamageDirFn = void(__fastcall*)(uintptr_t animator, void* edx, int dir);
+SetDamageDirFn s_setDamageDir = nullptr;
+constexpr uint32_t kAnimLastHitDir = 0x8C;
 using FindAnimFn     = int(__fastcall*)(uint32_t hash);
 using PoseFindFn     = const float*(__cdecl*)(const void* table, int size, uint32_t hash);
 using PilotInfoFn    = void(__fastcall*)(uintptr_t self, void* edx, const float* matrix, const float* velocity,
@@ -143,6 +173,31 @@ int index_of(uintptr_t unit)
 int soldier_state(uintptr_t unit)
 {
    return *(int*)(unit + g_soldier->mState);
+}
+
+// A DamageOwner for a character, or the engine's empty one (DamageOwner(0, 0, 0, 0, 0,
+// 1.0f), as the soldier's CollisionCallback builds it): an all-zero one would carry a
+// 0 damage multiplier.
+void make_owner(void* owner, int ownerIndex)
+{
+   const uintptr_t unit = ownerIndex >= 0 ? unit_of(ownerIndex) : 0;
+   if (!unit) {
+      s_damageOwner(owner, nullptr, nullptr, nullptr, 0, nullptr, nullptr, 1.0f);
+      return;
+   }
+   const uintptr_t slot = character_slot(ownerIndex);
+   s_damageOwner(owner, nullptr, (void*)slot, (void*)(unit - kControllable), *(int*)(slot + layout::Character::kTeam),
+                 *(void**)(unit + g_soldier->classPtr), nullptr, 1.0f);
+}
+
+// The unit's origin (its feet).
+void unit_position(uintptr_t unit, float* out)
+{
+   const uintptr_t geometry = unit - kControllable + kGeometry;
+   const float* m = (const float*)vslot<PtrThisFn>(geometry, kSlotGetMatrix)(geometry, nullptr);
+   out[0] = m[12];
+   out[1] = m[13];
+   out[2] = m[14];
 }
 
 // ---------------------------------------------------------------------------
@@ -554,12 +609,221 @@ void apply_buttons(uintptr_t unit, float dt)
    }
 }
 
+// ---------------------------------------------------------------------------
+// Flights (LaunchCharacter)
+// ---------------------------------------------------------------------------
+
+// What a launched character ran into. Noted in the soldier's collision callback, which
+// runs in the middle of the physics step, and reported from its update afterwards, so a
+// script's damage or kill never lands inside the collision pass.
+struct Impact {
+   uintptr_t object;   // the GameObject hit; 0 for geometry that has none
+   float     pos[3];
+   float     speed;
+};
+
+struct Flight {
+   uintptr_t unit;       // Controllable
+   int       charIndex;
+   uintptr_t thrower;    // entity never reported as hit (the thrower), or 0
+   float     time;
+   float     pos[3];     // where it was before this update
+   float     vel[3];     // over the last update, m/s
+   bool      measured;   // vel holds a measurement
+   bool      worldHit;   // a hit on geometry with no object was noted already
+   std::vector<uintptr_t> hit;
+   std::vector<Impact>    pending;
+};
+std::vector<Flight> s_flights;
+
+constexpr float kFlightMaxTime = 8.0f;
+
+bool  s_impactActive  = false;
+float s_impactInfo[4] = {};   // x, y, z, speed, for GetCharacterImpactInfo
+
+int find_flight(uintptr_t unit)
+{
+   for (size_t i = 0; i < s_flights.size(); ++i)
+      if (s_flights[i].unit == unit) return (int)i;
+   return -1;
+}
+
+float length3(const float* v)
+{
+   return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+}
+
+// Soldier states that are still in the air after a launch: fly, fly_recover (classes
+// that right themselves), fall (after it), and the jumps. Anything else means it came
+// down: the engine moves FLY to TUMBLE or BOUNCE on touching the ground.
+bool airborne_state(int state)
+{
+   return state == 9 || state == 12 || state == 8 || state == 4 || state == 6 || state == 7;
+}
+
+void note_contact(Flight& f, uintptr_t other)
+{
+   const uintptr_t object = other ? (uintptr_t)vslot<PtrThisFn>(other, kSlotCollGameObject)(other, nullptr) : 0;
+   if (object && (object == f.thrower || object == f.unit - kControllable)) return;
+   if (object) {
+      for (uintptr_t h : f.hit)
+         if (h == object) return;
+      f.hit.push_back(object);
+   } else {
+      if (f.worldHit) return;
+      f.worldHit = true;
+   }
+   Impact im{};
+   im.object = object;
+   unit_position(f.unit, im.pos);
+   im.speed = f.measured ? length3(f.vel) : 0.0f;
+   f.pending.push_back(im);
+}
+
+void note_contact_guarded(uintptr_t unit, uintptr_t other)
+{
+   const int i = find_flight(unit);
+   if (i < 0) return;
+   __try {
+      note_contact(s_flights[(size_t)i], other);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+   }
+}
+
+bool __fastcall hooked_soldier_collision(uintptr_t entity, void* edx, const void* result, uintptr_t other,
+                                         void* restrictor)
+{
+   const bool r = s_collisionCallback(entity, edx, result, other, restrictor);
+   if (!s_flights.empty()) note_contact_guarded(entity + kControllable, other);
+   return r;
+}
+
+void fire_flight(LuaEventId id, int charIndex, uintptr_t object, const float* pos, float speed)
+{
+   void* character = lua_event_character_from_index(charIndex);
+   if (!character) return;
+   const bool was = s_impactActive;
+   float saved[4];
+   std::memcpy(saved, s_impactInfo, sizeof(saved));
+   s_impactActive  = true;
+   s_impactInfo[0] = pos[0];
+   s_impactInfo[1] = pos[1];
+   s_impactInfo[2] = pos[2];
+   s_impactInfo[3] = speed;
+   lua_event_fire(id, character, (void*)object);
+   s_impactActive = was;
+   std::memcpy(s_impactInfo, saved, sizeof(saved));
+}
+
+bool sample_guarded(uintptr_t unit, int* state, float* pos)
+{
+   __try {
+      *state = soldier_state(unit);
+      unit_position(unit, pos);
+      return true;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+}
+
+// After the soldier's own update: report what it hit, and whether it came down.
+void follow_flight(uintptr_t unit, float dt)
+{
+   const int i = find_flight(unit);
+   if (i < 0) return;
+   Flight& f = s_flights[(size_t)i];
+   int   state = -1;
+   float pos[3];
+   if (unit_of(f.charIndex) != unit || !sample_guarded(unit, &state, pos)) {
+      s_flights.erase(s_flights.begin() + i);
+      return;
+   }
+
+   std::vector<Impact> hits;
+   hits.swap(f.pending);
+   const bool  hadVel    = f.measured;
+   const float lastVelY  = f.vel[1];
+   const float lastSpeed = f.measured ? length3(f.vel) : 0.0f;
+   float vel[3] = {0.0f, 0.0f, 0.0f};
+   const bool measured = dt > 0.0001f;
+   if (measured) {
+      for (int k = 0; k < 3; ++k) vel[k] = (pos[k] - f.pos[k]) / dt;
+      std::memcpy(f.vel, vel, sizeof(vel));
+      f.measured = true;
+   }
+   std::memcpy(f.pos, pos, sizeof(pos));
+   f.time += dt;
+
+   // Alive: the state says it. Dead in the air, the body keeps falling with no state to
+   // read, so it has landed once a fall stops.
+   bool landed;
+   if (state == kStateDead) landed = hadVel && measured && lastVelY < -2.0f && fabsf(vel[1]) < 0.5f;
+   else landed = !airborne_state(state);
+   const int charIndex = f.charIndex;
+   if (landed || f.time > kFlightMaxTime) s_flights.erase(s_flights.begin() + i);
+
+   // Callbacks last: they may launch, damage or kill, and change s_flights.
+   for (const Impact& h : hits) fire_flight(LuaEventId::CharacterImpact, charIndex, h.object, h.pos, h.speed);
+   if (landed) fire_flight(LuaEventId::CharacterLanded, charIndex, 0, pos, lastSpeed);
+}
+
+// ---------------------------------------------------------------------------
+// Hit reactions (SetCharacterHitReactions)
+// ---------------------------------------------------------------------------
+
+// Units whose hit flinch is off. Kept by unit, not character, and dropped once the unit
+// dies or the character moves on, so the next life flinches again.
+struct NoFlinch {
+   uintptr_t unit;
+   int       charIndex;
+};
+std::vector<NoFlinch> s_noFlinch;
+
+int find_no_flinch(uintptr_t unit)
+{
+   for (size_t i = 0; i < s_noFlinch.size(); ++i)
+      if (s_noFlinch[i].unit == unit) return (int)i;
+   return -1;
+}
+
+bool flinch_blocked(uintptr_t animator)
+{
+   for (const NoFlinch& n : s_noFlinch) {
+      __try {
+         if (*(uintptr_t*)(n.unit + g_soldier->animator) == animator) return true;
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+      }
+   }
+   return false;
+}
+
+// The hit direction is still recorded (the death animation reads it); only the flinch
+// overlay is skipped.
+void __fastcall hooked_set_damage_dir(uintptr_t animator, void* edx, int dir)
+{
+   if (!s_noFlinch.empty() && flinch_blocked(animator)) {
+      *(int*)(animator + kAnimLastHitDir) = dir;
+      return;
+   }
+   s_setDamageDir(animator, edx, dir);
+}
+
+void check_no_flinch(uintptr_t unit)
+{
+   const int i = find_no_flinch(unit);
+   if (i < 0) return;
+   const NoFlinch n = s_noFlinch[(size_t)i];
+   if (unit_of(n.charIndex) != unit || is_dead_guarded(unit)) s_noFlinch.erase(s_noFlinch.begin() + i);
+}
+
 bool __fastcall hooked_soldier_update(uintptr_t unit, void* /*edx*/, float dt)
 {
    if (!s_buttons.empty()) apply_buttons(unit, dt);
    const bool alive = s_update(unit, nullptr, dt);
    if (!s_attachments.empty()) drive(unit, dt);
    if (!s_hidden.empty()) check_hidden(unit);
+   if (!s_flights.empty()) follow_flight(unit, dt);
+   if (!s_noFlinch.empty()) check_no_flinch(unit);
    return alive;
 }
 
@@ -652,12 +916,49 @@ void lua_attach_install(uintptr_t base)
       s_setTrackable = reinterpret_cast<SetTrackableFn>(at(a->tracker_set_trackable));
    }
 
+   // PUSH EBP / MOV EBP,ESP / CMP [sInstance],0 / JE / MOV EAX,[EBP+0x10] / MOVAPS XMM2,XMM1
+   //                                               (CollisionManager::GetObjectsInRange)
+   if (a->collision_objects_in_range &&
+       guard(at(a->collision_objects_in_range), a->collision_objects_in_range, "CollisionManager::GetObjectsInRange",
+             "\x55\x8B\xEC\x83\x3D\x00\x00\x00\x00\x00\x74\x22\x8B\x45\x10\x0F\x28\xD1", "xxxxx????xxxxxxxxx"))
+      s_objectsInRange = (uintptr_t)at(a->collision_objects_in_range);
+   // PUSH EBP / MOV EBP,ESP / PUSH ECX / PUSH ESI / MOV ESI,ECX / PUSH imm32 / PUSH 0 / PUSH -1
+   //                                               (Damageable::ApplyDamage(desc, flags))
+   if (a->damageable_apply_damage_desc &&
+       guard(at(a->damageable_apply_damage_desc), a->damageable_apply_damage_desc, "Damageable::ApplyDamage",
+             "\x55\x8B\xEC\x51\x56\x8B\xF1\x68\x00\x00\x00\x00\x6A\x00\x6A\xFF", "xxxxxxxx????xxxx"))
+      s_applyDamage = reinterpret_cast<ApplyDamageFn>(at(a->damageable_apply_damage_desc));
+   // PUSH 9 / CALL SetState (EntitySoldier::Fly), and
+   // PUSH EBP / MOV EBP,ESP / AND ESP,-16 / SUB ESP,0x108 / PUSH ESI / MOV ESI,[EBP+0xC] / PUSH EDI
+   // / MOV EDI,ECX (EntitySoldier::CollisionCallback)
+   if (a->soldier_fly && a->soldier_collision_callback &&
+       guard(at(a->soldier_fly), a->soldier_fly, "EntitySoldier::Fly", "\x6A\x09\xE8", "xxx") &&
+       guard(at(a->soldier_collision_callback), a->soldier_collision_callback, "EntitySoldier::CollisionCallback",
+             "\x55\x8B\xEC\x83\xE4\xF0\x81\xEC\x08\x01\x00\x00\x56\x8B\x75\x0C\x57\x8B\xF9",
+             "xxxxxxxxxxxxxxxxxxx")) {
+      s_fly               = reinterpret_cast<FlyFn>(at(a->soldier_fly));
+      s_collisionCallback = reinterpret_cast<CollisionCallbackFn>(at(a->soldier_collision_callback));
+   }
+
+   // PUSH EBP / MOV EBP,ESP / PUSH ESI / MOV ESI,[EBP+8] / PUSH EDI / MOV EDI,ECX /
+   // MOV [EDI+0x8C],ESI   (SoldierAnimator::SetDamageDir)
+   if (a->soldier_animator_set_damage_dir &&
+       guard(at(a->soldier_animator_set_damage_dir), a->soldier_animator_set_damage_dir,
+             "SoldierAnimator::SetDamageDir",
+             "\x55\x8B\xEC\x56\x8B\x75\x08\x57\x8B\xF9\x89\xB7\x8C\x00\x00\x00", "xxxxxxxxxxxxxxxx"))
+      s_setDamageDir = reinterpret_cast<SetDamageDirFn>(at(a->soldier_animator_set_damage_dir));
+
    DetourTransactionBegin();
    DetourUpdateThread(GetCurrentThread());
-   const LONG r = DetourAttach(&(PVOID&)s_update, hooked_soldier_update);
+   LONG r = DetourAttach(&(PVOID&)s_update, hooked_soldier_update);
+   if (r == NO_ERROR && s_collisionCallback) r = DetourAttach(&(PVOID&)s_collisionCallback, hooked_soldier_collision);
+   if (r == NO_ERROR && s_setDamageDir) r = DetourAttach(&(PVOID&)s_setDamageDir, hooked_set_damage_dir);
    if (r != NO_ERROR || DetourTransactionCommit() != NO_ERROR) {
       if (r != NO_ERROR) DetourTransactionAbort();
-      s_update = nullptr;
+      s_update            = nullptr;
+      s_collisionCallback = nullptr;
+      s_fly               = nullptr;
+      s_setDamageDir      = nullptr;
       install_log("[LuaAttach] NOT installed: detouring failed (%ld)", (long)r);
       return;
    }
@@ -671,6 +972,8 @@ void lua_attach_uninstall()
    DetourTransactionBegin();
    DetourUpdateThread(GetCurrentThread());
    DetourDetach(&(PVOID&)s_update, hooked_soldier_update);
+   if (s_collisionCallback) DetourDetach(&(PVOID&)s_collisionCallback, hooked_soldier_collision);
+   if (s_setDamageDir) DetourDetach(&(PVOID&)s_setDamageDir, hooked_set_damage_dir);
    DetourTransactionCommit();
    s_installed = false;
    lua_attach_reset();
@@ -691,7 +994,10 @@ void lua_attach_reset()
    s_attachments.clear();
    s_hidden.clear();
    s_buttons.clear();
+   s_flights.clear();
+   s_noFlinch.clear();
    s_detachActive = false;
+   s_impactActive = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,14 +1390,8 @@ void* find_explosion_class(uint32_t hash)
 bool explode_guarded(void* cls, const float* pos, int ownerIndex)
 {
    __try {
-      alignas(4) uint8_t owner[0x1C] = {};   // DamageOwner, as KillCharacter builds it
-      const uintptr_t unit = ownerIndex >= 0 ? unit_of(ownerIndex) : 0;
-      if (unit) {
-         const uintptr_t slot = character_slot(ownerIndex);
-         s_damageOwner(owner, nullptr, (void*)slot, (void*)(unit - kControllable),
-                       *(int*)(slot + layout::Character::kTeam), *(void**)(unit + g_soldier->classPtr), nullptr,
-                       1.0f);
-      }
+      alignas(4) uint8_t owner[0x1C] = {};   // DamageOwner
+      make_owner(owner, ownerIndex);
       s_createExplosion(cls, nullptr, pos, owner, false, 0);
       return true;
    } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1134,4 +1434,235 @@ int lua_GetCharacterPosition(lua_State* L)
    g_lua.pushnumber(L, m[13]);
    g_lua.pushnumber(L, m[14]);
    return 3;
+}
+
+// ---------------------------------------------------------------------------
+// Objects: range queries, damage, pushes
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// CollisionManager::GetObjectsInRange in its own convention (see game_addrs.hpp).
+int objects_in_range(const float* centre, float radius, uintptr_t* results, int max)
+{
+   const uintptr_t fn     = s_objectsInRange;
+   const int       filter = kRangeFilter;
+   int count = 0;
+   __asm {
+      push  filter
+      push  0
+      push  max
+      movss xmm1, radius
+      mov   edx, results
+      mov   ecx, centre
+      call  fn
+      add   esp, 12
+      mov   count, eax
+   }
+   return count;
+}
+
+int range_guarded(const float* centre, float radius, uintptr_t* out, int max)
+{
+   __try {
+      return objects_in_range(centre, radius, out, max);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return 0;
+   }
+}
+
+bool damage_guarded(uintptr_t object, float amount, int ownerIndex)
+{
+   __try {
+      alignas(4) uint8_t desc[kDamageDescBytes] = {};
+      make_owner(desc, ownerIndex);
+      float* value = (float*)(desc + 0x1C);
+      value[0] = amount;
+      for (int k = 1; k <= 9; ++k) value[k] = 1.0f;   // every health type and shields at full
+      s_applyDamage(object + kDamageable, nullptr, desc, 0xFFFFFFFFu);
+      return true;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+}
+
+// ApplyPush(dir, speed, set): set replaces the velocity, else it is added the way an
+// explosion's push is. The soldier picks its own state from the result (FLY above 3 m/s
+// off the ground, TUMBLE when fast); units with Acklay data, and non-soldiers, ignore it.
+bool push_guarded(uintptr_t object, const float* v, bool set)
+{
+   __try {
+      const float speed = length3(v);
+      if (speed < 0.001f) return true;
+      const float dir[3] = {v[0] / speed, v[1] / speed, v[2] / speed};
+      vslot<PushFn>(object, kSlotApplyPush)(object, nullptr, dir, speed, set);
+      return true;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+}
+
+bool fly_guarded(uintptr_t unit)
+{
+   __try {
+      if (soldier_state(unit) == kStateDead) return false;
+      s_fly(unit - kControllable, nullptr);
+      return true;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+}
+
+bool aim_guarded(uintptr_t unit, float* out)
+{
+   __try {
+      std::memcpy(out, (const void*)(unit + kAimDir), sizeof(float) * 3);
+      return true;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+}
+
+uintptr_t arg_object(lua_State* L, int n)
+{
+   return (uintptr_t)g_lua.touserdata(L, n);
+}
+
+} // namespace
+
+// GetObjectsInRange(x, y, z, radius [, max]) -> { object, ... }, or nil
+int lua_GetObjectsInRange(lua_State* L)
+{
+   if (!s_installed || !s_objectsInRange) { g_lua.pushnil(L); return 1; }
+   if (!g_lua.isnumber(L, 1) || !g_lua.isnumber(L, 2) || !g_lua.isnumber(L, 3) || !g_lua.isnumber(L, 4)) {
+      g_lua.pushnil(L);
+      return 1;
+   }
+   const float centre[3] = {arg_float(L, 1), arg_float(L, 2), arg_float(L, 3)};
+   const float radius    = arg_float(L, 4);
+   int max = g_lua.isnumber(L, 5) ? g_lua.tointeger(L, 5) : 32;
+   if (max < 1) max = 1;
+   if (max > 128) max = 128;
+   uintptr_t found[128] = {};
+   const int count = radius > 0.0f ? range_guarded(centre, radius, found, max) : 0;
+   g_lua.newtable(L);
+   for (int i = 0; i < count && i < max; ++i) {
+      g_lua.pushnumber(L, (float)(i + 1));
+      g_lua.pushlightuserdata(L, (void*)found[i]);
+      g_lua.settable(L, -3);
+   }
+   return 1;
+}
+
+bool lua_objects_available()
+{
+   return s_installed && s_objectsInRange && s_applyDamage;
+}
+
+// DamageObject(object, amount [, owner]) -> true, or nil
+int lua_DamageObject(lua_State* L)
+{
+   if (!s_installed || !s_applyDamage) { g_lua.pushnil(L); return 1; }
+   const uintptr_t object = arg_object(L, 1);
+   if (!object || !g_lua.isnumber(L, 2) || !damage_guarded(object, arg_float(L, 2), arg_index(L, 3))) {
+      g_lua.pushnil(L);
+      return 1;
+   }
+   g_lua.pushboolean(L, 1);
+   return 1;
+}
+
+// PushObject(object, vx, vy, vz) -> true, or nil
+int lua_PushObject(lua_State* L)
+{
+   if (!s_installed) { g_lua.pushnil(L); return 1; }
+   const uintptr_t object = arg_object(L, 1);
+   const float v[3] = {arg_float(L, 2), arg_float(L, 3), arg_float(L, 4)};
+   if (!object || !push_guarded(object, v, false)) { g_lua.pushnil(L); return 1; }
+   g_lua.pushboolean(L, 1);
+   return 1;
+}
+
+// GetCharacterAim(charIndex) -> x, y, z of where the unit is aiming, or nil
+int lua_GetCharacterAim(lua_State* L)
+{
+   if (!s_installed) { g_lua.pushnil(L); return 1; }
+   const uintptr_t unit = unit_of(arg_index(L, 1));
+   float d[3];
+   if (!unit || !aim_guarded(unit, d)) { g_lua.pushnil(L); return 1; }
+   const float len = length3(d);
+   if (len < 0.0001f) { g_lua.pushnil(L); return 1; }
+   g_lua.pushnumber(L, d[0] / len);
+   g_lua.pushnumber(L, d[1] / len);
+   g_lua.pushnumber(L, d[2] / len);
+   return 3;
+}
+
+// ---------------------------------------------------------------------------
+// Launches
+// ---------------------------------------------------------------------------
+
+// LaunchCharacter(charIndex, vx, vy, vz [, thrower]) -> true, or nil
+int lua_LaunchCharacter(lua_State* L)
+{
+   if (!s_installed || !s_fly || !s_collisionCallback) { g_lua.pushnil(L); return 1; }
+   const int       charIndex = arg_index(L, 1);
+   const uintptr_t unit      = unit_of(charIndex);
+   if (!unit || find_victim(unit) >= 0) { g_lua.pushnil(L); return 1; }   // held: DetachCharacter first
+   const float v[3] = {arg_float(L, 2), arg_float(L, 3), arg_float(L, 4)};
+   if (!push_guarded(unit - kControllable, v, true) || !fly_guarded(unit)) { g_lua.pushnil(L); return 1; }
+
+   Flight f{};
+   f.unit      = unit;
+   f.charIndex = charIndex;
+   const uintptr_t thrower = unit_of(arg_index(L, 5));
+   f.thrower   = thrower ? thrower - kControllable : 0;
+   int state = 0;
+   sample_guarded(unit, &state, f.pos);   // where the measured speed starts from
+   const int i = find_flight(unit);
+   if (i >= 0) s_flights.erase(s_flights.begin() + i);
+   s_flights.push_back(f);
+   g_lua.pushboolean(L, 1);
+   return 1;
+}
+
+// GetCharacterImpactInfo() -> x, y, z, speed inside OnCharacterImpact/OnCharacterLanded, else nil
+int lua_GetCharacterImpactInfo(lua_State* L)
+{
+   if (!s_impactActive) { g_lua.pushnil(L); return 1; }
+   for (int k = 0; k < 4; ++k) g_lua.pushnumber(L, s_impactInfo[k]);
+   return 4;
+}
+
+bool lua_flight_available()
+{
+   return s_installed && s_fly && s_collisionCallback;
+}
+
+// ---------------------------------------------------------------------------
+// Hit reactions
+// ---------------------------------------------------------------------------
+
+// SetCharacterHitReactions(charIndex, enabled) -> true, or nil
+int lua_SetCharacterHitReactions(lua_State* L)
+{
+   if (!s_installed || !s_setDamageDir) { g_lua.pushnil(L); return 1; }
+   const int       charIndex = arg_index(L, 1);
+   const uintptr_t unit      = unit_of(charIndex);
+   if (!unit || g_lua.gettop(L) < 2) { g_lua.pushnil(L); return 1; }
+   const bool enabled = g_lua.toboolean(L, 2) != 0;
+   const int  i       = find_no_flinch(unit);
+   if (enabled) {
+      if (i >= 0) s_noFlinch.erase(s_noFlinch.begin() + i);
+   } else {
+      if (is_dead_guarded(unit)) { g_lua.pushnil(L); return 1; }
+      if (i < 0) s_noFlinch.push_back(NoFlinch{unit, charIndex});
+   }
+   g_lua.pushboolean(L, 1);
+   return 1;
+}
+
+bool lua_hit_reactions_available()
+{
+   return s_installed && s_setDamageDir;
 }

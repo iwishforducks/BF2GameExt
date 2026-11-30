@@ -3407,6 +3407,23 @@ namespace steam {
    // name hash (PblHash) at +0x18 (ExplosionClass::Read's inlined Find at 0x0051CF9D).
    constexpr uintptr_t explosion_create          = 0x0051DC10;
    constexpr uintptr_t explosion_class_list      = 0x007EC574;
+   // Objects, damage and flights (GetObjectsInRange, DamageObject, LaunchCharacter).
+   // CollisionManager::GetObjectsInRange(const PblVector3&, float, GameObject**, int max,
+   // const GameObject* ignore, int filter): ECX = centre, EDX = out, radius in XMM1, the
+   // other three pushed, plain RET (the caller pops them).
+   // Damageable::ApplyDamage(const DamageDesc&, unsigned flags): thiscall on
+   // GameObject+0x140, RET 8 (the path EntitySoldier::CollisionCallback damages through).
+   // EntitySoldier::Fly(): thiscall on the entity, PUSH 9 / CALL SetState.
+   // EntitySoldier::CollisionCallback(const CollisionResult*, CollisionObject*, Restrictor*):
+   // thiscall on the entity, RET 0xC; slot 0x154 of the soldier vtable (0x0079D268).
+   constexpr uintptr_t collision_objects_in_range = 0x0045E210;
+   constexpr uintptr_t damageable_apply_damage_desc = 0x004895E0;
+   constexpr uintptr_t soldier_fly               = 0x004EE200;
+   constexpr uintptr_t soldier_collision_callback = 0x004E5380;
+   // SoldierAnimator::SetDamageDir(DAMAGEDIR): thiscall, RET 4. Records the hit direction
+   // at +0x8C (for the death animation) and starts the 1 s upper-body hit flinch overlay;
+   // EntitySoldier::ApplyDamage (0x004E1B40) is its only caller (0x004E1C64).
+   constexpr uintptr_t soldier_animator_set_damage_dir = 0x00643470;
 
 } // namespace steam
 
