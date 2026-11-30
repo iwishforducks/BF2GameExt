@@ -153,6 +153,10 @@ Scripts can check the running version through `GameExt.version` or
 - **`SetCharacterHitReactions`** - Turns a unit's hit flinch off (or back on) for the rest of
   its life, without touching damage. A creature holding a soldier no longer shakes it about
   every time it is shot. Steam only for now. See the [Lua API](docs/user/LUA_API.md#character-controls).
+- **`GetCharacterEnergy`, `SetCharacterEnergy`, `AddCharacterEnergy`** - Read and change a
+  unit's energy bar, the stamina sprinting, jumping and combo moves spend, so a script can
+  reward or drain it (a creature that refills by eating, say). Changes follow the engine's
+  own rules for running dry and recovering. Steam and GOG. See the [Lua API](docs/user/LUA_API.md#character-controls).
 - **`dualcannon` weapon class** - A `cannon` with a second gun in the soldier's other
   hand (`OffhandGeometryName`, `OffhandHardPoint`, `OffhandFirePointName`) that fires
   from each gun in turn, per trigger pull or within a salvo (`AlternateMode`). Each gun

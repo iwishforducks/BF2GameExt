@@ -95,6 +95,18 @@ int lua_SetCharacterCameraTrack(lua_State* L);
 bool lua_hit_reactions_available();
 int lua_SetCharacterHitReactions(lua_State* L);
 
+// Energy (the stamina bar sprinting, jumping, rolling and combo EnergyCosts use, sized by
+// the ODF's EnergyBar): GetCharacterEnergy(charIndex) -> energy, max, exhausted;
+// SetCharacterEnergy(charIndex, value) and AddCharacterEnergy(charIndex, amount) -> the
+// new energy. Both go through the engine's own rules (EnergyBar::SetEnergy, Steam
+// 0x00491650): below zero the bar runs dry, stopping at the class minimum; refilled to
+// EnergyMinSprint it recovers; it never goes over EnergyBar. Release builds only
+// (SoldierLayout::energyBar).
+bool lua_energy_available();
+int lua_GetCharacterEnergy(lua_State* L);
+int lua_SetCharacterEnergy(lua_State* L);
+int lua_AddCharacterEnergy(lua_State* L);
+
 // Explosions and positions:
 //   CreateExplosion(class, x, y, z [, owner]) sets off a loaded explosion class (an
 //   explosion ODF the level loaded) at a point, credited to the owner character

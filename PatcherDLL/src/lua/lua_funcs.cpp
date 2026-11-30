@@ -1851,6 +1851,11 @@ void register_lua_functions(lua_State* L)
          lua_register_func(L, "SetCharacterCameraTrack", lua_SetCharacterCameraTrack);
       if (lua_hit_reactions_available())
          lua_register_func(L, "SetCharacterHitReactions", lua_SetCharacterHitReactions);
+      if (lua_energy_available()) {
+         lua_register_func(L, "GetCharacterEnergy",    lua_GetCharacterEnergy);
+         lua_register_func(L, "SetCharacterEnergy",    lua_SetCharacterEnergy);
+         lua_register_func(L, "AddCharacterEnergy",    lua_AddCharacterEnergy);
+      }
       lua_register_func(L, "GetCharacterPosition",     lua_GetCharacterPosition);
       if (lua_explosion_available())
          lua_register_func(L, "CreateExplosion",       lua_CreateExplosion);
