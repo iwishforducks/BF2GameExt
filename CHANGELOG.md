@@ -133,7 +133,14 @@ Scripts can check the running version through `GameExt.version` or
   bone, shifted and turned in its own axes as the script asks, playing a pose and unable to move or fire, and can
   move it to another bone mid-hold. `DetachCharacter` lets it go, optionally thrown so it flails
   through the air, in world or holder axes. `KillCharacter` kills with credit to a killer, which stock `KillObject`
-  can't, and can make the body vanish (for a victim that was eaten). `OnCharacterDetached` reports every release, including the automatic ones when
+  can't, and can make the body vanish (for a victim that was eaten).
+- **Character controls from Lua** - `SetCharacterButton` presses, holds or blocks a unit's
+  buttons over its AI or player, through the engine's own button logic, so a script can make an
+  AI use moves it never picks (a sprint attack, an alternate attack). `GetCharacterStance` and
+  `GetCharacterFacing` report the unit's soldier state and forward direction, and
+  `SetCharacterCameraTrack` puts a player on the death camera (it stops and watches the unit)
+  and back. `CreateExplosion` sets off any loaded explosion class at a point with kill credit,
+  and `GetCharacterPosition` gives a unit's origin. Steam only for now. See the [Lua API](docs/user/LUA_API.md#character-controls). `OnCharacterDetached` reports every release, including the automatic ones when
   either side dies. `GetObjectCharacter` turns a unit back into its character. Steam only
   for now. See the [Lua API](docs/user/LUA_API.md#holding-characters).
 - **`dualcannon` weapon class** - A `cannon` with a second gun in the soldier's other
