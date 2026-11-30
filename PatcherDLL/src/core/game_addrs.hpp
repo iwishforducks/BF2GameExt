@@ -3349,6 +3349,52 @@ namespace steam {
    constexpr uintptr_t acklay_melee_site         = 0x00660BD7;
    constexpr uintptr_t acklay_melee_mul          = 0x00660BF1;
 
+   // ---- Combo access from Lua (lua/lua_combo.cpp) --------------------------------
+
+   // PblHash::PblHash(const char*): thiscall, RET 4, returns this.
+   constexpr uintptr_t pbl_hash_ctor             = 0x00726D20;
+   // Combo::ReadConfig, State("NAME") case: LEA ECX,[EBP-0x20] / PUSH EAX / CALL PblHash::PblHash.
+   constexpr uintptr_t combo_state_hash_call     = 0x00475239;
+   // Combo::Attack::_ReadConfig, AttackId case: LEA ECX,[EBP-0x1C] / PUSH EAX / CALL PblHash::PblHash.
+   constexpr uintptr_t combo_attack_id_hash_call = 0x00472770;
+   // WeaponMelee::EnterState(ComboState): thiscall, RET 4.
+   constexpr uintptr_t melee_enter_state         = 0x0068BC30;
+   // WeaponMelee::ExitState(): thiscall, RET.
+   constexpr uintptr_t melee_exit_state          = 0x0068BEF0;
+   // WeaponMelee::ReleaseDamageData(): ECX = this, RET.
+   constexpr uintptr_t melee_release_damage_data = 0x0068BC00;
+   // WeaponMelee::Update(float): thiscall, RET 4.
+   constexpr uintptr_t melee_update              = 0x00689290;
+   // WeaponMelee::UpdateFire (0x0068C230): `MOV EAX,[ESI+0x140]` right after the
+   // victim's Deflect test fails, which loads the vtable for ApplyDamage. ESI = victim.
+   constexpr uintptr_t melee_fire_hit_site       = 0x0068CFBF;
+   // UpdateFire's ESP-frame slots: `MOV [ESP+0x1C],EDI` (this) and `MOV [ESP+0x74],ESI`
+   // (the current Combo::Attack*).
+   constexpr uintptr_t melee_fire_this_slot      = 0x0068C248;
+   constexpr uintptr_t melee_fire_attack_slot    = 0x0068C3FC;
+   // WeaponMelee::WeaponMelee: `MOV DWORD [ESI],weapon_melee_vtable`.
+   constexpr uintptr_t melee_ctor_vtable_store   = 0x006882A9;
+   constexpr uintptr_t weapon_melee_vtable       = 0x007B1578;
+
+   // ---- Holding a character on another's bone (lua/lua_attach.cpp) ----------------
+
+   // EntitySoldier::Update(float): thiscall on the Controllable (soldier+0x240), RET 4.
+   constexpr uintptr_t soldier_update            = 0x004E8920;
+   // SoldierAnimationBank::FindAnimation(hash): __fastcall(ECX = hash), -1 if absent.
+   constexpr uintptr_t soldier_anim_find         = 0x0063CAC0;
+   // Collision registration, each a JMP thunk taking ECX = soldier+0xC: Remove,
+   // AddAttached (EntityPropAnimated's attach), AddSoft and IsInCollisionList (the
+   // grappling hook's release).
+   constexpr uintptr_t collision_remove          = 0x00463C60;
+   constexpr uintptr_t collision_add_attached    = 0x00463C40;
+   constexpr uintptr_t collision_add_soft        = 0x00463C00;
+   constexpr uintptr_t collision_in_list         = 0x00464460;
+   // DamageOwner::DamageOwner(Character*, GameObject*, team, EntityClass*, WeaponClass*,
+   // float): thiscall, RET 0x18. Damageable::InstantDeath(const DamageOwner&, bool):
+   // thiscall on GameObject+0x140, RET 8.
+   constexpr uintptr_t damage_owner_ctor         = 0x00488570;
+   constexpr uintptr_t damageable_instant_death  = 0x004889D0;
+
 } // namespace steam
 
 // =============================================================================

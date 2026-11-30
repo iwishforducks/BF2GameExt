@@ -182,6 +182,117 @@ takes) and the vehicle entity as light userdata. As with the stock `On*` events,
 the filtered variants match on the *character*, not on the vehicle, and callbacks
 only fire on the host in multiplayer.
 
+## Combos
+
+Reads and drives the combo of a melee unit (a lightsaber, or any weapon with a `.combo`
+file), and reports its attacks landing. Steam only for now; on other builds none of
+these exist, so check before using them (`if SetCharacterComboState then`).
+
+| Function | Description | Since |
+|----------|-------------|-------|
+| `GetCharacterComboState(charIndex)` | Returns the current combo state's name and the name of the state before it, as written in the `.combo` file. A state whose name was never seen comes back as its hash, `"0x%08X"`. The second value is nil until the unit has changed state at least once. Returns nil when the unit has no melee weapon with a combo. | 1.2.0 |
+| `SetCharacterComboState(charIndex, state)` | Puts the unit's combo into the named state, the way the engine forces IDLE when a saber is put away. This works for a state no transition leads to, so a script can own states the player can't reach. The change applies on the weapon's next update, later in this frame or in the next. Entering the current state restarts it. Returns true when queued, or nil if the unit has no combo or the combo has no such state. | 1.2.0 |
+| `GetComboAttackHitId()` | Inside an `OnComboAttackHit` callback, the `AttackId` of the attack that hit. It is nil outside the callback, or for an attack without an `AttackId`. | 1.2.0 |
+
+| Event | Description | Since |
+|-------|-------------|-------|
+| `OnComboStateEnter(fn)` | Fires each time a melee unit's combo enters a state: through a transition, a forced change, or the IDLE the engine forces on a weapon switch. `fn(charIndex, unit)` gets the character index and the unit as light userdata; call `GetCharacterComboState` for the state and the one before it. | 1.2.0 |
+| `OnComboAttackHit(fn)` | Fires when a combo attack reaches a victim that did not deflect it, just before its damage. It fires once per victim per attack, the engine's own rule, so attacks sharing an `AttackId` count once. `fn(attacker, victim)` gets the attacker's character index and the victim as light userdata; call `GetComboAttackHitId` for the attack. | 1.2.0 |
+
+Both events come with the usual `Name`, `Team` and `Class` filters and a `Release`, for
+example `OnComboAttackHitClass(fn, "rnc_inf_rancor")` and
+`ReleaseComboAttackHit(handle)`. The filters match on the character: the attacker for
+`OnComboAttackHit`.
+
+```lua
+-- Tell a scripted move apart by its AttackId, then send the combo into a state
+-- that only the script can enter.
+OnComboAttackHitClass(
+    function(attacker, victim)
+        if GetComboAttackHitId() == "grab" then
+            SetCharacterComboState(attacker, "HOLD_IDLE")
+        end
+    end,
+    "rnc_inf_rancor")
+
+OnComboStateEnterClass(
+    function(charIndex, unit)
+        local state, previous = GetCharacterComboState(charIndex)
+        print(charIndex .. " went from " .. tostring(previous) .. " to " .. state)
+    end,
+    "rnc_inf_rancor")
+```
+
+Things to know:
+
+- **Inside a callback, the hit is still being processed.** Changes to the combo itself
+  wait for the weapon's next update, so a script can set a state from inside
+  `OnComboAttackHit` safely.
+- **The combo state is networked, but the callbacks run on the host only.** The
+  host's forced state reaches clients like any other state, so call
+  `SetCharacterComboState` on the host.
+- **Names are recorded while the `.combo` file loads**, so they're known for every
+  combo the level reads.
+
+## Holding Characters
+
+Lets one character carry another on a bone, the way a creature holds a soldier it has
+grabbed. Steam only for now, like the combo functions above.
+
+| Function | Description | Since |
+|----------|-------------|-------|
+| `AttachCharacterToBone(victim, holder, bone, animation [, x, y, z [, yaw, pitch, roll]])` | Holds `victim` on `holder`'s `bone`. `x, y, z` shift the victim along its own right, up and front axes (metres), and `yaw, pitch, roll` turn it about its own up, side and front axes through its root (degrees); both follow the victim, so `y` always moves it toward its head. Every frame the victim is moved there, plays `animation` full body, and can't move or fire. The victim's root, not its feet, sits on the point. `bone` follows the holder's animation on `IsAcklay` units, the only units the engine keeps an animated pose for. Otherwise, or with `bone` nil, the victim rides the holder's origin. Called again for a victim the same holder already holds, it moves the victim to the new bone and animation; with no offset given, the victim stays exactly where it is and follows the new bone from there (to hand a victim from a claw to the jaws, say). Returns true, or nil if either unit is missing or dead, the victim is in a vehicle or held by another unit, either one is already holding or held, or the animation isn't registered. | 1.2.0 |
+| `DetachCharacter(victim [, vx, vy, vz [, "holder"]])` | Lets the victim go and stands it up. With a velocity it's thrown: the soldier's own push sets the velocity, and with more than 3 m/s upward it flails through the air the way an explosion knocks a soldier. The velocity is in world axes, or with `"holder"` in the holder's (x right, y up, z forward). Returns true, or nil if it wasn't held. | 1.2.0 |
+| `GetCharacterHolder(victim)` | The character holding `victim`, or nil. | 1.2.0 |
+| `GetAttachedCharacter(holder)` | The character `holder` is holding, or nil. | 1.2.0 |
+| `GetObjectCharacter(object)` | The character whose unit `object` is, or nil. Use it on the victim `OnComboAttackHit` passes. | 1.2.0 |
+| `KillCharacter(victim [, killer [, hide]])` | Kills `victim`, credited to `killer`: `OnCharacterDeath` gets the killer, and kills, points and hunt scores count. Stock `KillObject` credits nobody. A held victim is let go first. With `hide` true the body vanishes at once instead of falling, the way a gibbed soldier's does (for a victim that was eaten). Returns true, or nil if the victim is missing or already dead. | 1.2.0 |
+| `GetCharacterDetachReason()` | Inside an `OnCharacterDetached` callback: `"script"`, `"killed"` (by `KillCharacter`), `"victim_died"`, `"holder_died"`, `"holder_gone"` or `"victim_gone"`. Nil outside it. | 1.2.0 |
+
+| Event | Description | Since |
+|-------|-------------|-------|
+| `OnCharacterDetached(fn)` | Fires on every release, whether scripted or automatic. `fn(victim, holder)` gets the victim's character index and the holder's unit as light userdata. The unit is nil when the holder is gone. Comes with the `Name`/`Team`/`Class` filters, which match the victim, and `ReleaseCharacterDetached`. | 1.2.0 |
+
+**The animation.** It has to be a custom soldier animation that some loaded ODF
+registers, the way vehicles name the pose their pilot plays. A soldier ODF can register
+one too: put `PilotAnimation = "thrown_flail"` in the holder's ODF. A name `X` plays each
+bank's `<bank>_<weapon>_X` clip, so `"thrown_flail"` plays the stock
+`human_rifle_thrown_flail` on troopers.
+
+```lua
+-- A creature grabs whoever its "grab" attack touches, and eats them on its next move.
+OnComboAttackHitClass(
+    function(attacker, victim)
+        local held = GetObjectCharacter(victim)
+        if held and GetComboAttackHitId() == "grab" and not GetAttachedCharacter(attacker) then
+            if AttachCharacterToBone(held, attacker, "hp_weapons", "thrown_flail", 0, 0.4, 0, 180) then
+                SetCharacterComboState(attacker, "HOLD_IDLE")
+            end
+        end
+    end,
+    "rnc_inf_rancor")
+
+OnComboStateEnterClass(
+    function(charIndex)
+        if GetCharacterComboState(charIndex) == "DEVOUR_SWALLOW" then
+            local held = GetAttachedCharacter(charIndex)
+            if held then KillCharacter(held, charIndex, true) end   -- eaten: no body
+        end
+    end,
+    "rnc_inf_rancor")
+```
+
+Things to know:
+
+- **The victim lets go automatically.** It's released when it dies, when its holder
+  dies, and when either unit is gone. A dead victim is left to the engine's own death
+  handling.
+- **The hand pose is the one last drawn.** The engine builds a creature's animated pose
+  while drawing it, so the victim trails the hand by a frame. An `IsAcklay` holder that
+  nobody can see keeps its last drawn pose.
+- **Single player and host only.** Holding isn't networked: the victim is placed by the
+  machine that called the function.
+
 ## Loading Screen
 
 | Function | Description | Since |
