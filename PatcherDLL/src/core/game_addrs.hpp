@@ -3400,6 +3400,17 @@ namespace steam {
    // Trackable*, int player): __fastcall(ECX, EDX), plain RET; it puts the chase camera back.
    constexpr uintptr_t trackable_track_death     = 0x00658640;
    constexpr uintptr_t tracker_set_trackable     = 0x0065AAF0;
+   // Camera modes (SetCharacterCameraMode). EntitySoldier::SetupCameraTrackMatrix(PblMatrix&,
+   // float): the chase camera's per-frame "where is my camera", virtual, thiscall on the
+   // soldier's Trackable (soldier+0x258), RET 8. Trackable::CheckFirstPerson(int player):
+   // thiscall on the Trackable, RET 4; UpdateFirstThirdPerson polls it every frame and
+   // switches the view when it changes. CameraTrackSetting::SetupCameraTrackMatrix(
+   // Trackable*, PblMatrix&, float dt, const PblMatrix& target, const PblVector3& aim,
+   // float moveTension, float aimTension, const GameObject* ignore): ECX = settings, dt in
+   // XMM3, the other seven pushed, RET 0x1C (the soldier's call at 0x004F271B).
+   constexpr uintptr_t soldier_setup_camera_track = 0x004F2290;
+   constexpr uintptr_t trackable_check_first_person = 0x00658830;
+   constexpr uintptr_t camera_track_setting_setup = 0x00659090;
    // Explosions (CreateExplosion). ExplosionClass::CreateExplosion(const PblVector3&,
    // const DamageOwner&, bool flying, CollisionObjectType): thiscall, RET 0x10
    // (WeaponMelee::EnterState's PlayExplosion calls it at 0x0068BDC0). The classes are a

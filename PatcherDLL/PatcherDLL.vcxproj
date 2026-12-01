@@ -317,6 +317,7 @@
     <ClCompile Include="src\lua\lua_events.cpp" />
     <ClCompile Include="src\lua\lua_combo.cpp" />
     <ClCompile Include="src\lua\character\attach.cpp" />
+    <ClCompile Include="src\lua\character\camera.cpp" />
     <ClCompile Include="src\lua\character\character_common.cpp" />
     <ClCompile Include="src\lua\character\controls.cpp" />
     <ClCompile Include="src\lua\character\damage.cpp" />

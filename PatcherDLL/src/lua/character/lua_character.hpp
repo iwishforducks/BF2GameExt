@@ -6,12 +6,13 @@
 
 // =============================================================================
 // Character functions for Lua: holding characters on bones, kills, damage, launches,
-// controls, energy and queries. Steam only.
+// controls, cameras, energy and queries. Steam only.
 //
 // One file per feature in lua/character/, each with its own notes:
 //   attach.cpp         AttachCharacterToBone, DetachCharacter, GetCharacterHolder,
 //                      GetAttachedCharacter, GetCharacterDetachReason (+ CharacterDetached)
-//   controls.cpp       SetCharacterButton, SetCharacterCameraTrack
+//   camera.cpp         SetCharacterCameraMode, GetCharacterCameraMode, SetCharacterCameraTrack
+//   controls.cpp       SetCharacterButton
 //   damage.cpp         KillCharacter, DamageObject, PushObject, CreateExplosion
 //   energy.cpp         GetCharacterEnergy, SetCharacterEnergy, AddCharacterEnergy
 //   flight.cpp         LaunchCharacter, GetCharacterImpactInfo (+ CharacterImpact/Landed)
@@ -20,8 +21,9 @@
 //                      GetCharacterPosition, GetCharacterAim, GetObjectsInRange
 // lua_character.cpp resolves the engine calls they share and owns the hooks:
 // EntitySoldier::Update (every feature that follows a unit runs from it, in a fixed
-// order), EntitySoldier::CollisionCallback (flights) and SoldierAnimator::SetDamageDir
-// (hit reactions). character_common.cpp has the shared character and Lua helpers.
+// order), EntitySoldier::CollisionCallback (flights), SoldierAnimator::SetDamageDir
+// (hit reactions), and EntitySoldier::SetupCameraTrackMatrix and Trackable::CheckFirstPerson
+// (cameras). character_common.cpp has the shared character and Lua helpers.
 //
 // Multiplayer: nothing here is networked; it runs where it is called (the host).
 //
@@ -33,6 +35,9 @@
 //   collision IsInCollisionList           -           0x00464460  -
 //   DamageOwner::DamageOwner              -           0x00488570  -
 //   Damageable::InstantDeath              -           0x004889D0  -
+//   EntitySoldier::SetupCameraTrackMatrix -           0x004F2290  -
+//   Trackable::CheckFirstPerson           -           0x00658830  -
+//   CameraTrackSetting::SetupCameraTrackMatrix -      0x00659090  -
 // =============================================================================
 
 void lua_character_install(uintptr_t exe_base);

@@ -83,8 +83,13 @@ extern InstantDeathFn s_instantDeath;
 
 // Optional: each feature that needs one is left out without it.
 extern uintptr_t           s_triggerUpdate;     // Trigger::Update (SetCharacterButton)
-extern TrackDeathFn        s_trackDeath;        // SetCharacterCameraTrack
+extern TrackDeathFn        s_trackDeath;        // camera follow mode (SetCharacterCameraTrack)
 extern SetTrackableFn      s_setTrackable;
+// CameraTrackSetting::SetupCameraTrackMatrix: ECX = settings, dt in XMM3, then (Trackable*,
+// PblMatrix&, target, aim, moveTension, aimTension, ignore) pushed, RET 0x1C. Owned by
+// camera.cpp, set by lua_character.cpp; s_cameraHooked once the two camera hooks are in.
+extern uintptr_t           s_trackSetup;        // camera orbit mode
+extern bool                s_cameraHooked;      // SetCharacterCameraMode
 extern CreateExplosionFn   s_createExplosion;   // CreateExplosion
 extern uintptr_t           s_explosionList;
 // CollisionManager::GetObjectsInRange: ECX = centre, EDX = out, radius in XMM1, then
@@ -137,14 +142,25 @@ int       push_index_or_nil(lua_State* L, int index);
 // attach.cpp: AttachCharacterToBone and friends.
 void attach_tick(uintptr_t unit, float dt);
 bool attach_holds(uintptr_t victim);           // the unit is held by someone
+uintptr_t attach_holder_of(uintptr_t victim);  // its holder (Controllable), or 0
 void attach_release_killed(uintptr_t victim);  // let go of it for KillCharacter
 void attach_reset();
 void attach_register(lua_State* L);
 
-// controls.cpp: SetCharacterButton, SetCharacterCameraTrack.
+// controls.cpp: SetCharacterButton.
 void controls_tick_before(uintptr_t unit, float dt);
 void controls_reset();
 void controls_register(lua_State* L);
+
+// camera.cpp: SetCharacterCameraMode, GetCharacterCameraMode, SetCharacterCameraTrack.
+void camera_tick_before(uintptr_t unit, float dt);   // orbit: the look input turns the camera
+void camera_tick(uintptr_t unit);                    // a mode ends with its unit
+// From the EntitySoldier::SetupCameraTrackMatrix hook: true if this module wrote the matrix.
+bool camera_matrix_override(uintptr_t trackable, float* matrix, float dt);
+// From the Trackable::CheckFirstPerson hook: 1 first person, 0 third, -1 the engine decides.
+int  camera_first_person(uintptr_t trackable);
+void camera_reset();
+void camera_register(lua_State* L);
 
 // damage.cpp: KillCharacter, DamageObject, PushObject, CreateExplosion.
 void damage_tick(uintptr_t unit);
