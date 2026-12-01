@@ -305,7 +305,9 @@ never picks on its own. Steam only for now, like the functions above.
 | `GetCharacterFacing(charIndex)` | The unit's forward direction, `x, y, z`. Nil if the character has no unit. | 1.2.0 |
 | `GetCharacterPosition(charIndex)` | The unit's origin (its feet), `x, y, z`. Stock `GetWorldPosition` gives the collision centre instead. Nil if the character has no unit. | 1.2.0 |
 | `CreateExplosion(class, x, y, z [, owner])` | Sets off an explosion class the level has loaded (an explosion ODF) at a point, with its damage, push, shake, effect and sound. Kills and damage are credited to the `owner` character. Use it to put a melee move's area effect where it lands: a combo's `PlayExplosion()` always goes off at the unit's feet. Returns true, or nil if the class isn't loaded. | 1.2.0 |
-| `SetCharacterCameraTrack(charIndex [, track])` | For a player: with `track` true (the default) the camera stops where it is and turns to follow their unit, the engine's death camera, as props with `TrackDeathOnAttach` use. With `track` false the normal chase camera comes back. Useful while the player is carried or thrown, when the chase camera would swing with the unit. Returns true, or nil if the character isn't a player or has no unit. | 1.2.0 |
+| `SetCharacterCameraMode(charIndex, mode [, ...])` | Sets a player's camera. `mode` is `"default"` (the engine's own: the player's first/third person choice), `"first"` (first person), `"third"` (third person), `"follow"` (stays where it is and turns to watch the unit: the engine's death camera), `"locked"` or `"orbit"`. `"locked", x, y, z [, yaw, pitch]` holds the camera at that point, looking that way (degrees; yaw 0 looks along +Z and 90 along +X, pitch up is positive); with no point, it stays wherever it is when the mode starts. `"orbit" [, distance]` is third person that circles the unit level with the world: the player's look input turns the camera round the unit instead of turning the unit, and the unit's own turning and tilting don't move it, so it stays steady while the unit is carried, thrown or spun. It keeps the unit's usual third-person framing, smoothing and wall checks; `distance` (metres) sets how far out it sits. For a unit held with `AttachCharacterToBone`, the camera passes through the holder (an `IsAcklay` holder is otherwise solid to cameras, as stock Acklays are). Every mode but `"first"` keeps the player in third person. The mode belongs to the unit and ends when it dies (the death camera takes over) or the player gets a new unit. Returns true, or nil if the character isn't a player, has no unit, or the mode is unknown. | 1.2.0 |
+| `GetCharacterCameraMode(charIndex)` | The player's camera mode, as `SetCharacterCameraMode` names it (`"default"` when none is set). Nil if the character isn't a player or has no unit. | 1.2.0 |
+| `SetCharacterCameraTrack(charIndex [, track])` | Shorthand for the `"follow"` camera mode: with `track` true (the default) the camera stops where it is and turns to follow the unit, the engine's death camera, as props with `TrackDeathOnAttach` use. With `track` false the normal chase camera comes back (`"default"`). Returns true, or nil if the character isn't a player or has no unit. | 1.2.0 |
 | `SetCharacterHitReactions(charIndex, enabled)` | With `enabled` false, the unit stops playing its hit flinch, the one-second upper-body jolt every hit starts. Damage, the HUD's hit marker and the direction of its death animation are unchanged. Useful while one unit holds another, where the holder's flinch shakes the held one. The setting belongs to the current unit and ends when it dies; `true` turns the flinch back on. Returns true, or nil if the character has no unit (or is dead, when turning it off). | 1.2.0 |
 | `GetCharacterEnergy(charIndex)` | The unit's energy bar, the stamina that sprinting, jumping, rolling and combo `EnergyCost`s spend: `energy, max, exhausted`. `max` is the ODF's `EnergyBar`. `exhausted` is true after the bar has run dry, until it refills to the ODF's `EnergyMinSprint`; sprinting and costly moves are refused until then. Nil if the character has no unit. Steam and GOG. | 1.2.0 |
 | `SetCharacterEnergy(charIndex, value)` | Sets the unit's energy, by the engine's own rules: it never goes over `max`; below zero the bar runs dry (and stops at the lowest the unit's costs can take it); at or over `EnergyMinSprint` an exhausted bar recovers. Returns the new energy, or nil if the character has no unit. Steam and GOG. | 1.2.0 |
@@ -328,10 +330,26 @@ Things to know:
   "Press")` sees one press, and Sprint needs the unit running forward like anyone else.
 - **It applies before the unit's update**, after its AI or player has written the frame's
   buttons, so it wins for the frames it lasts and then hands the button back.
-- **Host only.** Use it on AI units, which only exist on the host. The camera switch acts on
-  the machine it runs on, so in multiplayer only the host's own player is affected.
-- **The death camera ends itself on death.** A tracked player who then dies just stays on the
-  death camera, as after any death; only a player who survives needs `track` false.
+- **Host only.** Use it on AI units, which only exist on the host. The camera modes act on
+  the machine they run on, so in multiplayer only the host's own player is affected.
+- **Camera modes end on death.** A player who dies goes to the death camera as usual, and
+  their next unit starts on the default camera; only a player who survives needs `"default"`
+  set back.
+- **Orbit takes the look input.** While orbiting, mouse look turns the camera, at the unit's
+  `MaxTurnSpeed`, and the unit itself doesn't turn; it still moves and fires along its own
+  facing. Orbit uses the unit's standing third-person settings (`TrackCenter`,
+  `TrackOffset`) whatever its stance.
+- **Soldiers only.** In a vehicle the camera is the vehicle's; the mode applies again once the
+  player is back on foot.
+
+```lua
+-- A held player watches from a steady orbit instead of riding the creature's hand.
+SetCharacterCameraMode(victim, "orbit", 6.0)
+-- ... let go:
+SetCharacterCameraMode(victim, "default")
+-- A cut-scene shot from a fixed point, looking north-east and slightly down:
+SetCharacterCameraMode(player, "locked", 120, 15, -40, 45, -10)
+```
 
 ## Objects and Launches
 

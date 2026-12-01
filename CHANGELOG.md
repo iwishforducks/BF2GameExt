@@ -150,6 +150,13 @@ Scripts can check the running version through `GameExt.version` or
   and `OnCharacterLanded` (with `GetCharacterImpactInfo`) report what it hits on the way and
   where it comes down. `CreateExplosion` with no owner now does its damage (it carried a zero
   damage multiplier). Steam only for now. See the [Lua API](docs/user/LUA_API.md#objects-and-launches).
+- **Camera modes from Lua** - `SetCharacterCameraMode` puts a player's camera in first person,
+  third person, `follow` (stays put and watches the unit, the death camera), `locked` (a fixed
+  point and direction) or `orbit` (third person that circles the unit level with the world,
+  turned by the player's look input instead of the unit, so it holds steady while the unit is
+  carried or spun), or back to the default; `GetCharacterCameraMode` reads it. A mode ends
+  with the unit. `SetCharacterCameraTrack` is now shorthand for `follow`. Steam only for now.
+  See the [Lua API](docs/user/LUA_API.md#character-controls).
 - **`SetCharacterHitReactions`** - Turns a unit's hit flinch off (or back on) for the rest of
   its life, without touching damage. A creature holding a soldier no longer shakes it about
   every time it is shot. Steam only for now. See the [Lua API](docs/user/LUA_API.md#character-controls).

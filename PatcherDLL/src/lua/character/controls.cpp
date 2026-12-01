@@ -7,16 +7,12 @@
 // Controls, for driving a unit from a script (an AI's special moves, say).
 //
 //   SetCharacterButton(charIndex, button, "press"|"hold"|"block"|"release" [, seconds])
-//   SetCharacterCameraTrack(charIndex [, track])
 //
 // A button override is applied just before the soldier's own update, after the AI or
 // player controller has written the frame's buttons, by stepping the engine's own
 // Trigger::Update (Steam 0x0043A950: ECX = trigger, dt in XMM1, bool pushed, RET 4) on
 // a copy of the trigger it keeps, so presses, holds and taps read as the engine's own.
-//
-// The camera track switches a player's camera to the engine's death camera (it stops
-// and turns to follow the unit, as a TrackDeathOnAttach prop does: Trackable::TrackDeath,
-// Steam 0x00658640) or back to the chase camera (Tracker::SetTrackable, 0x0065AAF0).
+// (Cameras: camera.cpp.)
 // =============================================================================
 
 namespace charext {
@@ -165,49 +161,6 @@ int lua_SetCharacterButton(lua_State* L)
    return 1;
 }
 
-// ---------------------------------------------------------------------------
-// Camera (SetCharacterCameraTrack)
-// ---------------------------------------------------------------------------
-
-// The soldier's Trackable, Controllable-relative (EntityPropAnimated: LEA ECX,[soldier+0x258]
-// = Controllable+0x18), and Character::mPlayerId (stock IsCharacterHuman reads +0x130).
-constexpr uint32_t kTrackable      = 0x18;
-constexpr uint32_t kCharPlayerId   = 0x130;
-
-bool camera_guarded(int charIndex, bool track)
-{
-   __try {
-      const uintptr_t slot = character_slot(charIndex);
-      const uintptr_t unit = unit_of(charIndex);
-      if (!slot || !unit) return false;
-      const int player = *(int*)(slot + kCharPlayerId);
-      if (player < 0) return false;
-      // Track: the engine's death camera, which stays put and turns to follow the unit
-      // (what TrackDeathOnAttach props do). Chase: the normal camera again.
-      if (track) s_trackDeath(unit + kTrackable, nullptr, player, nullptr);
-      else s_setTrackable(unit + kTrackable, player);
-      return true;
-   } __except (EXCEPTION_EXECUTE_HANDLER) {
-      return false;
-   }
-}
-
-bool camera_available()
-{
-   return installed() && s_trackDeath && s_setTrackable;
-}
-
-// SetCharacterCameraTrack(charIndex, track) -> true, or nil
-int lua_SetCharacterCameraTrack(lua_State* L)
-{
-   if (!camera_available()) { g_lua.pushnil(L); return 1; }
-   const int  charIndex = arg_index(L, 1);
-   const bool track     = g_lua.gettop(L) < 2 || g_lua.toboolean(L, 2);
-   if (!camera_guarded(charIndex, track)) { g_lua.pushnil(L); return 1; }
-   g_lua.pushboolean(L, 1);
-   return 1;
-}
-
 } // namespace
 
 void controls_tick_before(uintptr_t unit, float dt)
@@ -223,7 +176,6 @@ void controls_reset()
 void controls_register(lua_State* L)
 {
    if (input_available()) lua_register_func(L, "SetCharacterButton", lua_SetCharacterButton);
-   if (camera_available()) lua_register_func(L, "SetCharacterCameraTrack", lua_SetCharacterCameraTrack);
 }
 
 } // namespace charext

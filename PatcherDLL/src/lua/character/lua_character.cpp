@@ -40,6 +40,14 @@ namespace {
 UpdateFn s_update    = nullptr; // Detours trampoline
 bool     s_installed = false;
 
+// EntitySoldier::SetupCameraTrackMatrix(PblMatrix&, float): thiscall on the soldier's
+// Trackable, RET 8. Trackable::CheckFirstPerson(int player): thiscall, RET 4. Both Detours
+// trampolines, for camera.cpp.
+using SetupCameraFn      = void(__fastcall*)(uintptr_t trackable, void* edx, float* matrix, float dt);
+using CheckFirstPersonFn = bool(__fastcall*)(uintptr_t trackable, void* edx, int player);
+SetupCameraFn      s_setupCamera      = nullptr;
+CheckFirstPersonFn s_checkFirstPerson = nullptr;
+
 // ---------------------------------------------------------------------------
 // Hooks
 // ---------------------------------------------------------------------------
@@ -49,12 +57,27 @@ bool     s_installed = false;
 bool __fastcall hooked_soldier_update(uintptr_t unit, void* /*edx*/, float dt)
 {
    controls_tick_before(unit, dt);
+   camera_tick_before(unit, dt);
    const bool alive = s_update(unit, nullptr, dt);
    attach_tick(unit, dt);
    damage_tick(unit);
    flight_tick(unit, dt);
    hit_reactions_tick(unit);
+   camera_tick(unit);
    return alive;
+}
+
+void __fastcall hooked_setup_camera(uintptr_t trackable, void* edx, float* matrix, float dt)
+{
+   if (camera_matrix_override(trackable, matrix, dt)) return;
+   s_setupCamera(trackable, edx, matrix, dt);
+}
+
+bool __fastcall hooked_check_first_person(uintptr_t trackable, void* edx, int player)
+{
+   const int answer = camera_first_person(trackable);
+   if (answer >= 0) return answer != 0;
+   return s_checkFirstPerson(trackable, edx, player);
 }
 
 bool __fastcall hooked_soldier_collision(uintptr_t entity, void* edx, const void* result, uintptr_t other,
@@ -166,6 +189,26 @@ void lua_character_install(uintptr_t base)
       s_trackDeath   = reinterpret_cast<TrackDeathFn>(at(a->trackable_track_death));
       s_setTrackable = reinterpret_cast<SetTrackableFn>(at(a->tracker_set_trackable));
    }
+   // PUSH EBP / MOV EBP,ESP / AND ESP,-16 / SUB ESP,0xB8 / PUSH ESI / MOV ESI,ECX
+   //                                         (EntitySoldier::SetupCameraTrackMatrix)
+   // PUSH EBP / MOV EBP,ESP / PUSH ESI / MOV ESI,ECX / PUSH EDI / MOV EAX,[ESI] / CALL [EAX+0x24]
+   //                                         (Trackable::CheckFirstPerson)
+   // PUSH EBP / MOV EBP,ESP / AND ESP,-16 / SUB ESP,0x168 / PUSH ESI / PUSH EDI / MOV EDI,[EBP+0xC]
+   // / MOV ESI,ECX                           (CameraTrackSetting::SetupCameraTrackMatrix)
+   if (s_trackDeath && a->soldier_setup_camera_track && a->trackable_check_first_person &&
+       a->camera_track_setting_setup &&
+       guard(at(a->soldier_setup_camera_track), a->soldier_setup_camera_track, "EntitySoldier::SetupCameraTrackMatrix",
+             "\x55\x8B\xEC\x83\xE4\xF0\x81\xEC\xB8\x00\x00\x00\x56\x8B\xF1", "xxxxxxxxxxxxxxx") &&
+       guard(at(a->trackable_check_first_person), a->trackable_check_first_person, "Trackable::CheckFirstPerson",
+             "\x55\x8B\xEC\x56\x8B\xF1\x57\x8B\x06\xFF\x50\x24", "xxxxxxxxxxxx") &&
+       guard(at(a->camera_track_setting_setup), a->camera_track_setting_setup,
+             "CameraTrackSetting::SetupCameraTrackMatrix",
+             "\x55\x8B\xEC\x83\xE4\xF0\x81\xEC\x68\x01\x00\x00\x56\x57\x8B\x7D\x0C\x8B\xF1",
+             "xxxxxxxxxxxxxxxxxxx")) {
+      s_setupCamera      = reinterpret_cast<SetupCameraFn>(at(a->soldier_setup_camera_track));
+      s_checkFirstPerson = reinterpret_cast<CheckFirstPersonFn>(at(a->trackable_check_first_person));
+      s_trackSetup       = (uintptr_t)at(a->camera_track_setting_setup);
+   }
 
    // PUSH EBP / MOV EBP,ESP / CMP [sInstance],0 / JE / MOV EAX,[EBP+0x10] / MOVAPS XMM2,XMM1
    //                                               (CollisionManager::GetObjectsInRange)
@@ -204,16 +247,22 @@ void lua_character_install(uintptr_t base)
    LONG r = DetourAttach(&(PVOID&)s_update, hooked_soldier_update);
    if (r == NO_ERROR && s_collisionCallback) r = DetourAttach(&(PVOID&)s_collisionCallback, hooked_soldier_collision);
    if (r == NO_ERROR && s_setDamageDir) r = DetourAttach(&(PVOID&)s_setDamageDir, hooked_set_damage_dir);
+   if (r == NO_ERROR && s_setupCamera) r = DetourAttach(&(PVOID&)s_setupCamera, hooked_setup_camera);
+   if (r == NO_ERROR && s_checkFirstPerson) r = DetourAttach(&(PVOID&)s_checkFirstPerson, hooked_check_first_person);
    if (r != NO_ERROR || DetourTransactionCommit() != NO_ERROR) {
       if (r != NO_ERROR) DetourTransactionAbort();
       s_update            = nullptr;
       s_collisionCallback = nullptr;
       s_fly               = nullptr;
       s_setDamageDir      = nullptr;
+      s_setupCamera       = nullptr;
+      s_checkFirstPerson  = nullptr;
+      s_trackSetup        = 0;
       install_log("[LuaCharacter] NOT installed: detouring failed (%ld)", (long)r);
       return;
    }
-   s_installed = true;
+   s_installed    = true;
+   s_cameraHooked = s_setupCamera && s_checkFirstPerson;
    install_log("[LuaCharacter] installed (EntitySoldier::Update 0x%08X)", (unsigned)a->soldier_update);
 }
 
@@ -225,8 +274,11 @@ void lua_character_uninstall()
    DetourDetach(&(PVOID&)s_update, hooked_soldier_update);
    if (s_collisionCallback) DetourDetach(&(PVOID&)s_collisionCallback, hooked_soldier_collision);
    if (s_setDamageDir) DetourDetach(&(PVOID&)s_setDamageDir, hooked_set_damage_dir);
+   if (s_setupCamera) DetourDetach(&(PVOID&)s_setupCamera, hooked_setup_camera);
+   if (s_checkFirstPerson) DetourDetach(&(PVOID&)s_checkFirstPerson, hooked_check_first_person);
    DetourTransactionCommit();
-   s_installed = false;
+   s_installed    = false;
+   s_cameraHooked = false;
    lua_character_reset();
 }
 
@@ -243,6 +295,7 @@ bool lua_flight_available()
 void lua_character_reset()
 {
    attach_reset();
+   camera_reset();
    controls_reset();
    damage_reset();
    flight_reset();
@@ -253,6 +306,7 @@ void lua_character_register(lua_State* L)
 {
    if (!s_installed) return;
    attach_register(L);
+   camera_register(L);
    controls_register(L);
    damage_register(L);
    energy_register(L);

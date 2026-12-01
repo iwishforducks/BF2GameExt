@@ -494,6 +494,12 @@ bool attach_holds(uintptr_t victim)
    return find_victim(victim) >= 0;
 }
 
+uintptr_t attach_holder_of(uintptr_t victim)
+{
+   const int i = find_victim(victim);
+   return i >= 0 ? s_attachments[(size_t)i].holder : 0;
+}
+
 void attach_release_killed(uintptr_t victim)
 {
    const int i = find_victim(victim);
